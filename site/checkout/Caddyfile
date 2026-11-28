@@ -1,0 +1,32 @@
+http://chitoproject.ir {
+    redir https://chitoproject.ir:9443{uri} 308
+}
+
+https://chitoproject.ir:9443 {
+    tls {
+        issuer acme {
+            disable_tlsalpn_challenge
+        }
+    }
+
+    header {
+        Referrer-Policy "no-referrer"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Content-Security-Policy "default-src 'none'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+    }
+
+    root * /var/www/chitoproject-site/current
+
+    @entry path / /orders /orders/
+    handle @entry {
+        rewrite * /index.html
+        file_server
+    }
+    handle /static/checkout.css {
+        file_server
+    }
+    handle {
+        respond 404
+    }
+}

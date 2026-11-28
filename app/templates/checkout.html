@@ -8,9 +8,17 @@
   <script src="/static/checkout.js" defer></script>
 </head>
 <body>
-<main>
-  <header><span class="logo" aria-hidden="true">چ</span><b dir="ltr">ChitoProject</b></header>
-  <article aria-labelledby="order-title">
+<header class="site-header">
+  <div class="shell header-inner">
+    <a class="brand" href="/orders" aria-label="صفحهٔ اصلی چیتوپروژه">
+      <span class="logo" aria-hidden="true">چ</span>
+      <span>چیتوپروژه <small dir="ltr">ChitoProject</small></span>
+    </a>
+    <a class="header-link" href="/orders">سفارش من</a>
+  </div>
+</header>
+<main class="shell">
+  <article class="order-card" aria-labelledby="order-title">
     {% if not stage %}
       <h1 id="order-title">سفارش من</h1>
       <p id="access-note">برای دیدن این مرحله، لینک شخصی سفارش را از بخش پیگیری ربات باز کن.</p>
@@ -57,5 +65,11 @@
     {% endif %}
   </article>
 </main>
+<footer class="site-footer">
+  <div class="shell footer-inner">
+    <span>چیتوپروژه</span>
+    <span>پیگیری سفارش و تحویل پروژه</span>
+  </div>
+</footer>
 </body>
 </html>
