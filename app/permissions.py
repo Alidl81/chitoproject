@@ -13,7 +13,7 @@ class Role(StrEnum):
 
 PERMISSIONS: dict[Role, frozenset[str]] = {
     Role.OWNER: frozenset({"*"}),
-    Role.MANAGER: frozenset({"projects.read", "projects.manage", "projects.review", "team.invite", "reports.read", "messages.reply", "customers.read"}),
+    Role.MANAGER: frozenset({"projects.read", "projects.manage", "projects.review", "team.invite", "site.manage", "reports.read", "messages.reply", "customers.read"}),
     Role.REVIEWER: frozenset({"projects.read", "projects.review", "messages.reply"}),
     Role.CONTRIBUTOR: frozenset({"projects.assigned.read", "projects.execute", "messages.reply"}),
     Role.SUPPORT: frozenset({"messages.reply", "customers.read"}),

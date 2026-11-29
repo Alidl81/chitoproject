@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block title %}محتوای سایت{% endblock %}
+{% block heading %}محتوای سایت{% endblock %}
+{% block content %}
+<section class="panel-card">
+  <h2>متن‌های عمومی ChitoProject</h2>
+  <p>این متن‌ها بعد از ذخیره در سایت عمومی نمایش داده می‌شوند.</p>
+  {% if error %}<p role="alert" class="notice">{{ error }}</p>{% endif %}
+  <form method="post" action="/admin/site" class="form-stack">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    {% for name, (label, limit) in fields.items() %}
+      <label for="site-{{ name }}">{{ label }}
+        {% if name.endswith('_answer') or name in ('intro', 'order_note', 'services_intro') %}
+          <textarea id="site-{{ name }}" name="{{ name }}" rows="2" maxlength="{{ limit }}" required>{{ values[name] }}</textarea>
+        {% else %}
+          <input id="site-{{ name }}" name="{{ name }}" value="{{ values[name] }}" maxlength="{{ limit }}" required>
+        {% endif %}
+      </label>
+    {% endfor %}
+    <button type="submit" class="button primary">ذخیرهٔ محتوا</button>
+  </form>
+</section>
+{% endblock %}

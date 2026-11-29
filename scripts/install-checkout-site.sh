@@ -13,7 +13,7 @@ fail() { printf '%s\n' "$*" >&2; exit 1; }
 
 [[ $EUID -eq 0 ]] || fail 'Run as root.'
 [[ $# -eq 0 ]] || fail 'Usage: install-checkout-site.sh'
-assets=(site.css board.webp vazirmatn.woff2)
+assets=(site.css site.js mascot.webp badge.webp vazirmatn.woff2)
 for file in site/checkout/index.html site/checkout/Caddyfile app/static/checkout.css "${assets[@]/#/site/checkout/assets/}"; do
     [[ -f "$source_dir/$file" ]] || fail "Missing release file: $file"
 done
@@ -71,9 +71,12 @@ if [[ -f /var/backups/chitoproject-domain-443/installed ]]; then
 fi
 if [[ -e "$caddy_site" ]]; then
     [[ -f "$caddy_site" && ! -L "$caddy_site" ]] || fail "Expected a regular configuration at $caddy_site."
-    if ! cmp -s "$link_dir/new.caddy" "$caddy_site" &&
-       [[ "$(sha256sum < "$caddy_site")" != 6553be2c7adefc0d44d96b29dcb3548a2bda26bff2fe5558622bfcad9ceae0d9* ]]; then
-        fail "A different site configuration exists at $caddy_site."
+    if ! cmp -s "$link_dir/new.caddy" "$caddy_site"; then
+        read -r config_hash _ < <(sha256sum < "$caddy_site")
+        case "$config_hash" in
+            6553be2c7adefc0d44d96b29dcb3548a2bda26bff2fe5558622bfcad9ceae0d9|            582fea7ed96061e60f62c92bf7dfea71e928472d39d02cbc3fc3113a38717c47|            9bea0a69105a4e949bbd6bf097c88b0c95b36fd3328cd7a0a044fad5d7dbae80) ;;
+            *) fail "A different site configuration exists at $caddy_site." ;;
+        esac
     fi
     cp -a -- "$caddy_site" "$link_dir/original.caddy"
 fi

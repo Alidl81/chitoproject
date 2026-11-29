@@ -13,7 +13,7 @@ https://chitoproject.ir:9443 {
         Referrer-Policy "no-referrer"
         X-Content-Type-Options "nosniff"
         X-Frame-Options "DENY"
-        Content-Security-Policy "default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+        Content-Security-Policy "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
     }
 
     root * /var/www/chitoproject-site/current
@@ -23,7 +23,13 @@ https://chitoproject.ir:9443 {
         rewrite * /index.html
         file_server
     }
-    @assets path /assets/site.css /assets/board.webp /assets/vazirmatn.woff2 /static/checkout.css
+    handle /site-content.json {
+        reverse_proxy 127.0.0.1:8000 {
+            header_up Host 46.249.107.214
+            header_up -Cookie
+        }
+    }
+    @assets path /assets/site.css /assets/site.js /assets/mascot.webp /assets/badge.webp /assets/vazirmatn.woff2 /static/checkout.css
     handle @assets {
         file_server
     }

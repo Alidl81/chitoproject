@@ -32,7 +32,8 @@ restore() {
         rm -- "$state/xray.changed" || return 1
     fi
     if [[ -f "$state/caddy.changed" ]]; then
-        cp -a -- "$state/caddy.original" "$caddy_site" || return 1
+        # Preserve the currently deployed site's asset routes and revert its HTTP redirect.
+        sed -i 's|redir https://chitoproject.ir{uri}|redir https://chitoproject.ir:9443{uri}|' "$caddy_site" || return 1
         systemctl reload caddy.service || return 1
         rm -- "$state/caddy.changed" || return 1
     fi
@@ -55,7 +56,7 @@ if [[ ${1:-install} == rollback ]]; then
 fi
 
 site_ready() {
-    probe "$@" | grep -F '<title>چیتوپروژه | استودیو نرم‌افزار و سخت‌افزار</title>' >/dev/null
+    probe "$@" | grep -F '<title>ChitoProject | استودیو نرم‌افزار و سخت‌افزار</title>' >/dev/null
 }
 
 probe() {

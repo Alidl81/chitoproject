@@ -86,7 +86,9 @@ def notice_label(value: str) -> str:
     return labels.get(value, "درخواست انجام نشد یا صفحه به‌روز شده است.")
 
 
-templates.globals.update(role_label=role_label, format_local=format_local, notice_label=notice_label)
+templates.globals.update(
+    role_label=role_label, format_local=format_local, notice_label=notice_label, has_permission=has_permission,
+)
 
 
 def _aware(value: datetime) -> datetime:
