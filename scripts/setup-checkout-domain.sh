@@ -5,7 +5,7 @@ umask 077
 readonly domain=chitoproject.ir ipv4=46.249.107.214
 readonly xray_config=/usr/local/etc/xray/config.json xray_port=10443
 readonly caddy_config=/etc/caddy/Caddyfile
-readonly caddy_site=/etc/caddy/conf.d/chitoproject-domain-443.caddy
+readonly caddy_site=/etc/caddy/conf.d/chitoproject-standalone.caddy
 readonly proxy_dir=/etc/chitoproject-checkout-proxy
 readonly proxy_unit=chitoproject-checkout-proxy.service
 readonly unit_file=/etc/systemd/system/$proxy_unit
@@ -32,7 +32,7 @@ restore() {
         rm -- "$state/xray.changed" || return 1
     fi
     if [[ -f "$state/caddy.changed" ]]; then
-        rm -f -- "$caddy_site" || return 1
+        cp -a -- "$state/caddy.original" "$caddy_site" || return 1
         systemctl reload caddy.service || return 1
         rm -- "$state/caddy.changed" || return 1
     fi
@@ -41,18 +41,22 @@ restore() {
         [[ ! -d "$proxy_dir" ]] || rmdir -- "$proxy_dir" || result=1
     fi
     if ((result == 0)); then
-        rm -f -- "$state/installed" "$state/backup.ready" "$state/xray.original"
+        rm -f -- "$state/installed" "$state/backup.ready" "$state/xray.original" "$state/caddy.original"
         rmdir -- "$state" || result=1
     fi
     return "$result"
 }
 
 if [[ ${1:-install} == rollback ]]; then
-    [[ -f "$state/backup.ready" ]] || fail 'No completed backup found.'
+    [[ -f "$state/caddy.original" && -f "$state/backup.ready" ]] || fail 'No completed backup found.'
     restore || fail "Rollback needs attention. Backup: $state/xray.original"
     printf 'Original Xray and Caddy settings restored.\n'
     exit
 fi
+
+site_ready() {
+    probe "$@" | grep -F '<title>چیتوپروژه | استودیو نرم‌افزار و سخت‌افزار</title>' >/dev/null
+}
 
 probe() {
     curl --noproxy '*' --silent --show-error --fail --max-time 8 \
@@ -61,14 +65,18 @@ probe() {
 
 if [[ -f "$state/installed" ]]; then
     systemctl is-active --quiet "$proxy_unit"
-    [[ "$(probe 443 "https://$domain/")" == ChitoProject ]] || fail 'The installed endpoint did not respond as expected.'
+    site_ready 443 "https://$domain/" || fail 'The installed endpoint did not respond as expected.'
     printf 'Already configured: https://%s\n' "$domain"
     exit
 fi
 
-[[ ! -e "$state" && ! -e "$unit_file" && ! -e "$proxy_dir" && ! -e "$caddy_site" ]] \
+[[ ! -e "$state" && ! -e "$unit_file" && ! -e "$proxy_dir" && ! -e /etc/caddy/conf.d/chitoproject-domain-443.caddy ]] \
     || fail 'An existing checkout proxy setup was found. Inspect it before proceeding.'
 [[ -f "$xray_config" && ! -L "$xray_config" ]] || fail 'Expected a regular Xray configuration file.'
+source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+[[ -f "$caddy_site" && ! -L "$caddy_site" ]] && cmp -s "$source_dir/site/checkout/Caddyfile" "$caddy_site" \
+    || fail 'Install this release of the standalone website first.'
+site_ready 9443 "https://$domain:9443/" || fail 'The standalone site must work on 9443 before switching 443.'
 systemctl is-active --quiet xray.service || fail 'Xray is not active.'
 systemctl is-active --quiet caddy.service || fail 'Caddy is not active.'
 [[ "$(systemctl show xray.service -p ExecStart --value)" == *"/usr/local/bin/xray run -config $xray_config"* ]] \
@@ -176,44 +184,17 @@ fi
 
 mkdir -m 0700 -- "$state"
 cp -a -- "$xray_config" "$state/xray.original"
+cp -a -- "$caddy_site" "$state/caddy.original"
 touch "$state/backup.ready"
 
 touch "$state/caddy.changed"
-cat > "$caddy_site" <<'CADDY'
-http://chitoproject.ir {
-    redir https://chitoproject.ir{uri} 308
-}
-
-https://chitoproject.ir:9443 {
-    tls {
-        issuer acme {
-            disable_tlsalpn_challenge
-        }
-    }
-
-    @checkout path /orders /orders/* /static/checkout.css /static/checkout.js
-    handle @checkout {
-        reverse_proxy 127.0.0.1:8000 {
-            header_up Host 46.249.107.214
-        }
-    }
-
-    handle / {
-        respond "ChitoProject" 200
-    }
-
-    handle {
-        respond 404
-    }
-}
-CADDY
-chmod 0644 "$caddy_site"
+sed 's|redir https://chitoproject.ir:9443|redir https://chitoproject.ir|' "$state/caddy.original" > "$caddy_site"
 caddy validate --config "$caddy_config"
 systemctl reload caddy.service
 
 # Obtain and verify the certificate before interrupting Xray.
 for attempt in {1..15}; do
-    if [[ "$(probe 9443 "https://$domain:9443/" 2>/dev/null)" == ChitoProject ]]; then
+    if site_ready 9443 "https://$domain:9443/" 2>/dev/null; then
         break
     fi
     [[ $attempt != 15 ]] || fail 'Caddy TLS is not ready. Check inbound TCP 80 and the Caddy journal.'
@@ -256,7 +237,7 @@ for attempt in {1..10}; do
 done
 
 systemctl enable --now "$proxy_unit"
-[[ "$(probe 443 "https://$domain/")" == ChitoProject ]] || fail 'HTTPS failed through HAProxy.'
+site_ready 443 "https://$domain/" || fail 'HTTPS failed through HAProxy.'
 status=$(curl --noproxy '*' --silent --show-error --max-time 8 \
     --resolve "$domain:443:127.0.0.1" --output /dev/null --write-out '%{http_code}' "https://$domain/admin")
 [[ "$status" == 404 ]] || fail 'Unexpected response for the admin path on the checkout domain.'
