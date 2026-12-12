@@ -1,0 +1,32 @@
+:root {
+  color-scheme: light dark;
+  font-family: system-ui, sans-serif;
+}
+
+body {
+  margin: 0;
+  padding: 1.25rem;
+  background: var(--tg-theme-bg-color, #fff);
+  color: var(--tg-theme-text-color, #222);
+}
+
+main {
+  max-width: 32rem;
+  margin: 0 auto;
+}
+
+form {
+  display: grid;
+  gap: 0.75rem;
+}
+
+input,
+button {
+  min-height: 2.75rem;
+  padding: 0.5rem;
+  font: inherit;
+}
+
+#status {
+  min-height: 1.5rem;
+}

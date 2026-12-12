@@ -1,0 +1,16 @@
+name = "chitoproject-phase1-telegram-auth-poc"
+main = "src/index.mjs"
+compatibility_date = "2026-12-12"
+workers_dev = true
+
+[vars]
+HMAC_CURRENT_KEY_ID = "phase1-current"
+HMAC_PREVIOUS_KEY_ID = ""
+
+[[durable_objects.bindings]]
+name = "PROBE"
+class_name = "Probe"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Probe"]

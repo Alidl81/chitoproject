@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <title>ChitoProject Phase 1 key provisioning</title>
+    <script src="https://telegram.org/js/telegram-web-app.js"></script>
+    <script src="/provision.js" defer></script>
+    <link rel="stylesheet" href="/provision.css" />
+  </head>
+  <body>
+    <main>
+      <h1>Development key provisioning</h1>
+      <p>This one-time form is only for the isolated Phase 1 development bot.</p>
+      <form id="provision-form" autocomplete="off">
+        <label for="key-id">Key ID</label>
+        <input id="key-id" name="key-id" pattern="[A-Za-z0-9._-]{1,32}" required />
+        <label for="key-hex">HMAC key (hex)</label>
+        <input id="key-hex" name="key-hex" type="password" minlength="64" maxlength="128" required />
+        <button type="submit">Provision once</button>
+      </form>
+      <p id="status" role="status" aria-live="polite"></p>
+    </main>
+  </body>
+</html>

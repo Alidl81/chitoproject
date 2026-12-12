@@ -1,0 +1,5 @@
+.dev.vars
+.secret-input
+.wrangler/
+node_modules/
+wrangler.temporary.toml

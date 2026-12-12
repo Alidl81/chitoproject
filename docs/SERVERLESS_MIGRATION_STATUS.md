@@ -2,18 +2,18 @@
 
 **Branch:** `codex/serverless-full-migration`
 
-**Baseline:** `638123b90bcbec92b53204247a801c48dc46b32c`
+**Baseline:** `6e411b088beb2d892a288cbc4c32df7a0296634f`
 
 **Status date:** 2026-12-12
 
-The current checkpoint completes Phase 0 source audit and publishes a separately sourced cost/quota report. The migration is not production-ready. No application cutover, production access, account changes, or data movement occurred.
+The current checkpoint completes Phase 0 source audit and publishes a separately sourced cost/quota report. The migration is not production-ready. No application cutover, production account access or changes, or data movement occurred. One temporary, unclaimed Cloudflare preview account was used only for the Phase 1 development Worker.
 
 ## Phase checklist
 
 | Phase | Status | Evidence / exit criteria |
 |---|---|---|
 | 0 — Complete source audit | **Complete** | [SERVERLESS_AUDIT.md](SERVERLESS_AUDIT.md) inventories system features, model/migration history, security controls, deployment shape, and risks. [SERVERLESS_COSTS.md](SERVERLESS_COSTS.md) lists current official quotas and costs. |
-| 1 — Architecture and proof of concept | **Blocked at the first integration gate** | Need isolated Telegram Serverless dev bot and account access to test a documented secure key source + HMAC implementation through a signed request to local/staging Worker. Official runtime docs do not document crypto/HMAC or a user secret store. No integration is claimed. |
+| 1 — Secure Telegram Serverless integration POC | **BLOCKED — secure integration not proven** | POC scaffold, Node unit tests, and a temporary development Worker exist. Actual Telegram runtime crypto and signed end-to-end request are not tested; Telegram KV confidentiality/access controls are not documented sufficiently for a secret vault; temporary Wrangler secret write is unauthenticated; local integrated Durable Object request returns 503. See [PHASE1_POC_REPORT.md](PHASE1_POC_REPORT.md), [TELEGRAM_RUNTIME_CAPABILITIES.md](TELEGRAM_RUNTIME_CAPABILITIES.md), [TELEGRAM_SECRET_PROVISIONING.md](TELEGRAM_SECRET_PROVISIONING.md), and [PHASE1_SECURITY_TESTS.md](PHASE1_SECURITY_TESTS.md). |
 | 2 — Database and migration tools | Not started | Versioned D1 schema, export/import, file mover, verifier, machine-readable migration report, and recovery rehearsal. Requires Phase 1 choice and confidential local staging snapshot/representative fixture; no production data access. |
 | 3 — Core backend | Not started | Worker API for all core entities, permissions, conversations, project transitions, payment stages, files, reports, and audits, with parity and race-condition tests. |
 | 4 — Telegram bot | Not started | Full customer/team flow parity through Telegram Serverless and shared Worker API. |
@@ -45,9 +45,25 @@ The Python test environment required a repo-local ignored `.venv` and `tzdata` f
 
 ## Next executable task
 
-1. Create a separate development bot with Telegram Serverless enabled in BotFather and obtain its CLI access token locally. Do not send tokens in chat or commit them.
-2. In an isolated, non-production Cloudflare account, create a local/staging Worker project. Store the Worker-side HMAC key with Wrangler secret management.
-3. Verify from the actual Telegram Serverless runtime whether a documented HMAC/Web Crypto primitive and secure secret provisioning mechanism exist. Run a nonce/timestamp/body-digest signed request to a local/staging Worker and test invalid signature, expiry, duplicate nonce, duplicate update ID, and body tampering.
-4. If that path works, commit the Phase 1 scaffold and tests, then proceed to D1 schema/transaction POC and R2/Queue bindings. If not, stop the Telegram integration milestone and select an authorized server-side ingress design before porting application features.
+Phase 1 remains the only active milestone. Do not start Phase 2. Clear the blockers in [PHASE1_POC_REPORT.md](PHASE1_POC_REPORT.md):
+
+1. Link `poc/telegram-serverless` to the dedicated development bot and confirm `tgcloud status` reports it. The latest status in that folder still says “Not linked to a bot yet.” Keep the bot credential local.
+2. Run `npx tgcloud run tasks/cryptoProbe '{}'` on Telegram Serverless and record the API booleans and RFC 4231 result.
+3. Resolve the secret-store decision. Telegram KV is not approved as a confidential HMAC key vault on the evidence reviewed. Do not store a shared key there unless the confidentiality and access controls are established and accepted.
+4. Configure the Worker key using an authorized secret-management path. The temporary preview account used here was unauthenticated for `wrangler secret put`; do not claim it without explicit authorization.
+5. Fix the integrated local Durable Object path that returned 503, then verify first-use and duplicate replay behavior.
+6. Only after these gates pass, run the signed development-bot update through SDK `fetch` and the complete positive and negative matrix against the isolated Worker. Update the architecture decision from new evidence; keep Phase 2 unstarted in this task.
 
 No live BotFather webhook, production bot, Bale webhook, ZarinPal callback, Cloudflare production Worker, production database, or production object store was changed.
+
+## Phase 1 POC verification
+
+- Worker unit tests: 25 passed using Node.js and an in-memory replay-store adapter.
+- Provisioning unit tests: 5 passed with mock KV.
+- Node Web Crypto probe and RFC 4231 HMAC-SHA256 case 1: passed on Node.js 24.19.0 only.
+- Cloudflare Wrangler: 4.173.1; isolated temporary Worker deployment succeeded at <https://chitoproject-phase1-telegram-auth-poc.smart-amaryllis.workers.dev>. No account claim was made and no Worker key was configured.
+- Remote method/path/missing-signature checks rejected as expected (405/404/401).
+- Local integrated Wrangler signed request failed with 503 from the Durable Object replay path.
+- Telegram Serverless: <code>npm run status</code> reports “Not linked to a bot yet” in <code>poc/telegram-serverless</code>; the actual runtime task and real update flow were not run.
+
+Option **B** is the current architecture decision: a secure path may be possible with additional verified runtime and secret-store configuration, but this POC does not prove it. Phase 1 remains **BLOCKED** under the hard security requirement. Do not begin Phase 2 until the blockers in [PHASE1_POC_REPORT.md](PHASE1_POC_REPORT.md) are cleared.

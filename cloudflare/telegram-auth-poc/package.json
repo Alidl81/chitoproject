@@ -1,0 +1,14 @@
+{
+  "name": "chitoproject-telegram-auth-poc",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --import ./test/register-cloudflare-workers.mjs --test test/*.test.mjs",
+    "dev": "wrangler dev --local",
+    "poc:prepare-local": "node scripts/local-worker-smoke.mjs --prepare",
+    "poc:test-local": "node scripts/local-worker-smoke.mjs"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}
