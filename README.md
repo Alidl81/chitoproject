@@ -9,6 +9,9 @@ The platform includes a customer intake flow, project tracking, a role-based col
 - **Admin roles and workflows:** [docs/ADMIN_GUIDE_FA.md](docs/ADMIN_GUIDE_FA.md)
 - **Security model and operational notes:** [docs/SECURITY_FA.md](docs/SECURITY_FA.md)
 - **Legacy source audit:** [docs/LEGACY_AUDIT_FA.md](docs/LEGACY_AUDIT_FA.md)
+- **Serverless migration audit:** [docs/SERVERLESS_AUDIT.md](docs/SERVERLESS_AUDIT.md)
+- **Serverless migration status:** [docs/SERVERLESS_MIGRATION_STATUS.md](docs/SERVERLESS_MIGRATION_STATUS.md)
+- **Cloudflare cost and quota report:** [docs/SERVERLESS_COSTS.md](docs/SERVERLESS_COSTS.md)
 - **Contributor guide:** [CONTRIBUTING_FA.md](CONTRIBUTING_FA.md)
 
 ## Stack
