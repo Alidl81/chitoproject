@@ -1,69 +1,100 @@
-# Serverless Migration Status
+# ChitoProject Serverless Migration Status
 
-**Branch:** `codex/serverless-full-migration`
+- **Branch:** `codex/serverless-full-migration`
+- **Starting checkpoint:** `6e411b088beb2d892a288cbc4c32df7a0296634f`
+- **Status:** **NOT LIVE — launch blocked**
+- **Status date:** 2026-12-13 (Asia/Tehran)
 
-**Baseline:** `6e411b088beb2d892a288cbc4c32df7a0296634f`
+The final execution context superseded the earlier Phase 1-only setup. Work now targets a separate Cloudflare Worker using Telegram Bot API webhooks and Telegram's `secret_token` header. The earlier Telegram Serverless HMAC POC remains historical evidence and does not establish a deployed application integration. No production service or webhook was changed, and no Phase 2 business migration is being reported as complete.
 
-**Status date:** 2026-12-12
+## Current decision
 
-The current checkpoint completes Phase 0 source audit and publishes a separately sourced cost/quota report. The migration is not production-ready. No application cutover, production account access or changes, or data movement occurred. One temporary, unclaimed Cloudflare preview account was used only for the Phase 1 development Worker.
+**Option B for the launch candidate:** Telegram-to-Worker authentication can use Telegram Bot API's documented webhook `secret_token`, persistent D1 update-ID deduplication, and a Cloudflare Queue. The isolated candidate Worker is deployed with its application disabled, and no real Telegram update has been sent through it. This is a supported protocol design, not end-to-end proof or a live application. The Bot API webhook secret is a shared header value over HTTPS; it does not cryptographically sign the body or provide a signed timestamp. Replay protection here is persistent update-ID deduplication, not the timestamp/nonce HMAC protocol from the earlier POC. See [Telegram setWebhook](https://core.telegram.org/bots/api#setwebhook).
 
-## Phase checklist
+**The launch is blocked.** Do not call the project live or cut over the main bot until the gates below are complete. Telegram Serverless-to-Worker HMAC was not proven in the actual Telegram runtime; this direct Bot API webhook design does not rely on that runtime.
 
-| Phase | Status | Evidence / exit criteria |
+## Current Cloudflare resources
+
+Cloudflare authentication was verified with `npx.cmd wrangler whoami`. The logged-in account reported no paid account subscriptions. Wrangler is `4.173.1`.
+
+| Resource | Current state | Details |
 |---|---|---|
-| 0 — Complete source audit | **Complete** | [SERVERLESS_AUDIT.md](SERVERLESS_AUDIT.md) inventories system features, model/migration history, security controls, deployment shape, and risks. [SERVERLESS_COSTS.md](SERVERLESS_COSTS.md) lists current official quotas and costs. |
-| 1 — Secure Telegram Serverless integration POC | **BLOCKED — secure integration not proven** | POC scaffold, Node unit tests, and a temporary development Worker exist. Actual Telegram runtime crypto and signed end-to-end request are not tested; Telegram KV confidentiality/access controls are not documented sufficiently for a secret vault; temporary Wrangler secret write is unauthenticated; local integrated Durable Object request returns 503. See [PHASE1_POC_REPORT.md](PHASE1_POC_REPORT.md), [TELEGRAM_RUNTIME_CAPABILITIES.md](TELEGRAM_RUNTIME_CAPABILITIES.md), [TELEGRAM_SECRET_PROVISIONING.md](TELEGRAM_SECRET_PROVISIONING.md), and [PHASE1_SECURITY_TESTS.md](PHASE1_SECURITY_TESTS.md). |
-| 2 — Database and migration tools | Not started | Versioned D1 schema, export/import, file mover, verifier, machine-readable migration report, and recovery rehearsal. Requires Phase 1 choice and confidential local staging snapshot/representative fixture; no production data access. |
-| 3 — Core backend | Not started | Worker API for all core entities, permissions, conversations, project transitions, payment stages, files, reports, and audits, with parity and race-condition tests. |
-| 4 — Telegram bot | Not started | Full customer/team flow parity through Telegram Serverless and shared Worker API. |
-| 5 — Bale bot | Not started | Webhook receiver, duplicate validation, messaging/file transfer, and shared business logic parity. |
-| 6 — Admin panel | Not started | Complete Persian RTL panel on Pages with all current functions, security, and role checks. |
-| 7 — Files, payment, archives | Not started | Private R2 migration; server-side ZarinPal; compatibility for existing links; AES ZIP proof, 7-Zip test, legacy archive read, and performance measurement. |
-| 8 — Queue and scheduling | Not started | Durable D1 ledgers, ordering, retries/DLQ/recovery, broadcasts, cleanup, and two-day/one-day reminders. |
-| 9 — Integration testing | Not started | Full local/staging tests, including migration fixtures and both providers; live production services remain out of scope. |
-| 10 — Migration readiness | Not started | Backup/restore, production migration and rollback checklist, capacity/cost validation. Prepare only; do not cut over. |
+| Candidate Worker | Deployed, disabled | `https://chito-project-serverless-dev.chi2play-official.workers.dev`; version `a8f3523d-9832-4629-9bce-06035d2289c0`; `APP_MODE=disabled`. It is separate from the existing checkout proxy. |
+| D1 | Created and schema-applied | `chito-project-serverless-dev`, ID `9a86f7ee-2805-4925-a7ed-e24d3cbc0aa1`, region `EEUR`. It contains the 24 source-model tables and 36 indexes plus Cloudflare migration metadata. No source rows were copied. |
+| Queue | Created and bound | `chito-project-incoming-dev`; producer and retry/DLQ consumer are configured. The consumer parks unprocessed updates; Python business handlers have not been ported. |
+| Dead-letter Queue | Created | `chito-project-incoming-dlq-dev`. |
+| R2 | **Unavailable / blocked** | `wrangler r2 bucket list` returned Cloudflare error `10042` asking to enable R2 through the dashboard. [Official R2 onboarding](https://developers.cloudflare.com/r2/get-started/) requires a subscription checkout; [free allowances](https://developers.cloudflare.com/r2/pricing/) do not prevent billable overage. No R2 activation or bucket creation was attempted. |
+| Secrets | None set on candidate | The main bot token and payment details are not in source. Owner/payment secret provisioning is available locally but was not run because the owner ID/card details are not in the project context. |
 
-## Verification run for this checkpoint
+The D1 schema was generated from `app.models.Base.metadata`. It is an empty development schema, not a database migration. It must not be used to replace historical data.
 
-Run from the repository root:
+## Telegram and historical data state
+
+- The Desktop token was read locally with the owner's explicit authorization and verified through a temporary, deleted preflight Worker. `getMe` identified `ChitoProject_bot` (`8610437853`). The token was not printed, added to source, or found in a text-file scan of the repo and relevant Wrangler/npm logs.
+- The latest `getWebhookInfo` result for the main bot had an empty webhook URL, `pending_update_count: 0`, and allowed updates `message`, `edited_message`, and `callback_query`. No `setWebhook` call was made and no pending updates were discarded. A sanitized local pre-change snapshot is outside Git at `work/chitoproject-runtime/telegram-webhook-before.json`.
+- The checked-in `deploy/systemd/chitoproject-telegram.service` runs the existing Python long-polling bot. The Python application remains the source of truth and still depends on the VPS for current functionality.
+- No original application database or uploaded files are present in this checkout; `data/uploads` contains only `.gitkeep`. The deployment guide references `/var/lib/chitoproject` on the VPS, but no VPS database was accessed. **Historical data migration has not succeeded and has not been attempted.**
+- No owner Telegram ID was found in the tracked configuration or available local database. No card number or account-holder name was available in the Codex context.
+
+## Implemented candidate code
+
+`cloudflare/serverless-app` contains an isolated Worker, D1 schema migration, webhook ingress, and queue retry/DLQ wiring. The webhook requires `APP_MODE=enabled`, D1, Queue, a configured Telegram webhook secret, JSON content type, a body no larger than 1 MiB, and a valid integer `update_id`. It uses Web Crypto HMAC `verify` to compare the shared header token, inserts updates under the source database's unique `(platform, update_id)` constraint, and returns success only after durable handoff. Retry after an uncertain Queue response can re-enqueue the existing pending row; processing is not yet implemented. Pending queue messages retry and move to the configured DLQ rather than being acknowledged as handled.
+
+The Worker currently implements only a non-secret health response and fail-closed webhook/inbox scaffolding. Customer registration, project submission, conversations, project tracking, team management, payment receipts, administrator review, file delivery, admin Pages, and historical data import are **not implemented** in the Worker. Manual payment mode is selected in dev vars (`PAYMENT_MODE=manual_card`, `ZARINPAL_ENABLED=false`), but no payment UI or review flow is live. Existing ZarinPal code and records were not changed.
+
+`cloudflare/serverless-app/scripts/provision-owner-payment-secrets.ps1` collects the owner ID and manual card/account-holder details locally. Card and holder inputs use non-echoing secure prompts; values go to Wrangler stdin and only Worker Secrets are written. It has not been run. No secret values were committed or deployed.
+
+## Verification performed
+
+From the repository root:
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest -q
-.\.venv\Scripts\python.exe -m ruff check app tests
-node --test cloudflare/checkout/worker.test.mjs
+.\.venv\Scripts\python.exe cloudflare/serverless-app/scripts/generate_schema.py
+.\.venv\Scripts\python.exe cloudflare/serverless-app/scripts/verify_schema.py
 ```
 
-Results on the unchanged Python/checkout application:
+Result: **24 tables, 36 indexes, 0 foreign-key violations** in the in-memory SQLite verification.
 
-- `pytest`: **27 passed** (`2.41s`). Test fixture uses in-memory SQLite and a temporary upload path.
-- Ruff: **All checks passed**.
-- Node checkout Worker tests: **4 passed, 0 failed**.
-- `alembic heads`: `0007_website_checkout (head)`.
+From `cloudflare/serverless-app`:
 
-The Python test environment required a repo-local ignored `.venv` and `tzdata` for this Windows host. The `tzdata` install was local-only; `pyproject.toml` was not changed. These tests do not validate new serverless code because none has been added in this Phase 0 checkpoint.
+```powershell
+npm test
+npm run check
+npx.cmd wrangler --version
+npx.cmd wrangler d1 migrations apply chito-project-serverless-dev --remote
+npx.cmd wrangler d1 execute chito-project-serverless-dev --remote --command "SELECT count(*) AS table_count FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+npx.cmd wrangler d1 execute chito-project-serverless-dev --remote --command "SELECT count(*) AS index_count FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_%'"
+npx.cmd wrangler d1 execute chito-project-serverless-dev --remote --command "PRAGMA foreign_key_check"
+npx.cmd wrangler deploy
+curl.exe -i https://chito-project-serverless-dev.chi2play-official.workers.dev/health
+curl.exe -i -X POST -H 'content-type: application/json' --data-binary '{}' https://chito-project-serverless-dev.chi2play-official.workers.dev/api/telegram/webhook
+npx.cmd wrangler queues list
+```
 
-## Next executable task
+Results: **10 candidate Worker Node tests passed**, syntax checks passed, remote D1 reported 26 tables including Cloudflare metadata, 36 indexes, and an empty foreign-key check. Deploy succeeded. Health returned `200` with `state=scaffold_only`; unauthenticated webhook call returned `503 not_ready`. Queue listing reported one producer and one consumer; no real queue message was sent. A first deploy attempt used a future compatibility date and was rejected; the config was corrected to `2026-12-12` (Cloudflare API UTC date), and the subsequent deploy succeeded.
 
-Phase 1 remains the only active milestone. Do not start Phase 2. Clear the blockers in [PHASE1_POC_REPORT.md](PHASE1_POC_REPORT.md):
+The secret provisioning PowerShell file was syntax-parsed without running it. The pre-existing Python and checkout tests were previously recorded as passing in the Phase 0 report; they were not rerun in this launch turn. No actual Telegram runtime update, payment, file, admin workflow, or production request was tested.
 
-1. Link `poc/telegram-serverless` to the dedicated development bot and confirm `tgcloud status` reports it. The latest status in that folder still says “Not linked to a bot yet.” Keep the bot credential local.
-2. Run `npx tgcloud run tasks/cryptoProbe '{}'` on Telegram Serverless and record the API booleans and RFC 4231 result.
-3. Resolve the secret-store decision. Telegram KV is not approved as a confidential HMAC key vault on the evidence reviewed. Do not store a shared key there unless the confidentiality and access controls are established and accepted.
-4. Configure the Worker key using an authorized secret-management path. The temporary preview account used here was unauthenticated for `wrangler secret put`; do not claim it without explicit authorization.
-5. Fix the integrated local Durable Object path that returned 503, then verify first-use and duplicate replay behavior.
-6. Only after these gates pass, run the signed development-bot update through SDK `fetch` and the complete positive and negative matrix against the isolated Worker. Update the architecture decision from new evidence; keep Phase 2 unstarted in this task.
+## Hard launch gates
 
-No live BotFather webhook, production bot, Bale webhook, ZarinPal callback, Cloudflare production Worker, production database, or production object store was changed.
+| Gate | State |
+|---|---|
+| Worker deployed | **Scaffold only; not application-ready** |
+| D1 operational | **Development schema only; no business handlers or source rows** |
+| Private R2 operational | **Blocked by account activation/checkout and overage risk** |
+| Queue business processing | **Not implemented; pending messages retry to DLQ** |
+| Main Telegram webhook correctly configured | **No; webhook remains empty** |
+| Real Telegram update processed | **No** |
+| Customer workflows | **Not ported** |
+| Manual receipt submission and administrator decision | **Not ported** |
+| File delivery | **Not ported; requires private object storage** |
+| No VPS dependency | **No; current Python system remains active source of truth** |
+| Historical migration | **Not attempted; source DB/files unavailable locally** |
 
-## Phase 1 POC verification
+Do not cut over. See [SERVERLESS_CUTOVER_RUNBOOK.md](SERVERLESS_CUTOVER_RUNBOOK.md) for gates and rollback constraints. The account-level R2 activation decision and local owner/payment inputs remain with the owner. Never move or overwrite the original database or uploaded files.
 
-- Worker unit tests: 25 passed using Node.js and an in-memory replay-store adapter.
-- Provisioning unit tests: 5 passed with mock KV.
-- Node Web Crypto probe and RFC 4231 HMAC-SHA256 case 1: passed on Node.js 24.19.0 only.
-- Cloudflare Wrangler: 4.173.1; isolated temporary Worker deployment succeeded at <https://chitoproject-phase1-telegram-auth-poc.smart-amaryllis.workers.dev>. No account claim was made and no Worker key was configured.
-- Remote method/path/missing-signature checks rejected as expected (405/404/401).
-- Local integrated Wrangler signed request failed with 503 from the Durable Object replay path.
-- Telegram Serverless: <code>npm run status</code> reports “Not linked to a bot yet” in <code>poc/telegram-serverless</code>; the actual runtime task and real update flow were not run.
+## Related audit and historical Phase 1 reports
 
-Option **B** is the current architecture decision: a secure path may be possible with additional verified runtime and secret-store configuration, but this POC does not prove it. Phase 1 remains **BLOCKED** under the hard security requirement. Do not begin Phase 2 until the blockers in [PHASE1_POC_REPORT.md](PHASE1_POC_REPORT.md) are cleared.
+- [SERVERLESS_AUDIT.md](SERVERLESS_AUDIT.md) — source system inventory and risks.
+- [SERVERLESS_COSTS.md](SERVERLESS_COSTS.md) — Cloudflare plan limits and cost sources.
+- [PHASE1_POC_REPORT.md](PHASE1_POC_REPORT.md), [TELEGRAM_RUNTIME_CAPABILITIES.md](TELEGRAM_RUNTIME_CAPABILITIES.md), [TELEGRAM_SECRET_PROVISIONING.md](TELEGRAM_SECRET_PROVISIONING.md), and [PHASE1_SECURITY_TESTS.md](PHASE1_SECURITY_TESTS.md) — historical Telegram Serverless HMAC POC; they do not prove this launch candidate.

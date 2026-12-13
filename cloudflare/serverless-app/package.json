@@ -1,0 +1,12 @@
+{
+  "name": "chito-project-serverless-app",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "check": "node --check src/index.mjs && node --check src/telegram-webhook.mjs"
+  },
+  "devDependencies": {
+    "wrangler": "4.173.1"
+  }
+}

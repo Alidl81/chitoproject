@@ -1,0 +1,33 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "chito-project-serverless-dev",
+  "main": "src/index.mjs",
+  "compatibility_date": "2026-12-12",
+  "workers_dev": true,
+  "vars": {
+    "APP_MODE": "disabled",
+    "PAYMENT_MODE": "manual_card",
+    "ZARINPAL_ENABLED": "false"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "chito-project-serverless-dev",
+      "database_id": "9a86f7ee-2805-4925-a7ed-e24d3cbc0aa1",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "queues": {
+    "producers": [
+      { "binding": "INCOMING_QUEUE", "queue": "chito-project-incoming-dev" }
+    ],
+    "consumers": [
+      {
+        "queue": "chito-project-incoming-dev",
+        "max_batch_size": 10,
+        "max_retries": 5,
+        "dead_letter_queue": "chito-project-incoming-dlq-dev"
+      }
+    ]
+  }
+}
