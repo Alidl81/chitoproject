@@ -29,6 +29,7 @@ class Transport(Protocol):
     async def send_message(self, chat_id: str, text: str, keyboard: list[list[dict[str, str]]] | None = None) -> str: ...
     async def edit_message_text(self, chat_id: str, message_id: str, text: str, keyboard: list[list[dict[str, str]]] | None = None) -> None: ...
     async def delete_message(self, chat_id: str, message_id: str) -> bool: ...
+    async def clear_keyboard(self, chat_id: str, message_id: str) -> None: ...
     async def answer_callback(self, callback_id: str, text: str = "") -> None: ...
     async def download_to(self, file_id: str, destination_dir: Path, max_bytes: int) -> tuple[Path, str, str, int]: ...
     async def close(self) -> None: ...
@@ -62,6 +63,16 @@ class BotAdapter:
         except (httpx.TimeoutException, httpx.NetworkError) as exc:
             raise ProviderError(f"{self.platform} transport unavailable") from exc
         except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 400:
+                try:
+                    error = exc.response.json()
+                except ValueError:
+                    error = {}
+                description = str(error.get("description", "")).casefold() if isinstance(error, dict) else ""
+                if method in {"editMessageText", "editMessageReplyMarkup"} and "message is not modified" in description:
+                    return True
+                if method == "deleteMessage" and "message to delete not found" in description:
+                    return True
             retry_after = None
             try:
                 retry_after = int(exc.response.headers.get("Retry-After", "")) or None
@@ -140,6 +151,11 @@ class BotAdapter:
 
     async def delete_message(self, chat_id: str, message_id: str) -> bool:
         return bool(await self._api("deleteMessage", {"chat_id": chat_id, "message_id": message_id}))
+
+    async def clear_keyboard(self, chat_id: str, message_id: str) -> None:
+        await self._api("editMessageReplyMarkup", {
+            "chat_id": chat_id, "message_id": message_id, "reply_markup": {"inline_keyboard": []},
+        })
 
     async def answer_callback(self, callback_id: str, text: str = "") -> None:
         await self._api("answerCallbackQuery", {"callback_query_id": callback_id, "text": text[:180]})

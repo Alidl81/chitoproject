@@ -21,16 +21,18 @@ from app.bot.files import (
 )
 from app.bot.flow import _review_delivery, document_budget
 from app.bot.flow import queue_customer_message as _queue_customer_message
-from app.bot.operations import TERMINAL, cancel_reminders, enqueue_text, schedule_reminders
+from app.bot.operations import TERMINAL, cancel_reminders, schedule_reminders
 from app.bot.payment import (
     PAYMENT_WINDOW,
     asset_path,
     cancel_pending,
     configured_for,
     create_encrypted_archive,
+    dismiss_stage_message,
     is_expired,
     stage_configured,
     stage_job,
+    stage_screen,
     verified,
 )
 from app.bot.review import dismiss_previews
@@ -577,9 +579,10 @@ async def review_stage_receipt(stage_id: str, request: Request, db: AsyncSession
         if not 5 <= len(reason.strip()) <= 500:
             return redirect(target, "receipt-reason")
         stage.status = "awaiting_payment"
-        await enqueue_text(
-            db, chat, f"رسید مرحلهٔ {stage.number} تأیید نشد.\nدلیل: {reason.strip()}",
-            f"receipt-return:{stage.id}:{random_token(8)}", keyboard=[[{"text": "ارسال رسید", "callback_data": f"c:pe:{callback}"}]],
+        await dismiss_stage_message(db, chat, stage, "stage_card")
+        await stage_screen(
+            db, chat, stage, f"رسید مرحلهٔ {stage.number} · {project.public_id} تأیید نشد.\nدلیل: {reason.strip()}",
+            [[{"text": "ارسال دوبارهٔ رسید", "callback_data": f"c:pe:{callback}"}]],
         )
         project.updated_at = now_utc()
         db.add(ProjectEvent(project_id=project.id, actor_type="admin", actor_id=str(admin.id),
@@ -613,6 +616,7 @@ async def review_stage_receipt(stage_id: str, request: Request, db: AsyncSession
             return redirect(target, "receipt-checked")
         stage.bank_reference, stage.verified_at, stage.status = reference, now_utc(), "paid"
         project.updated_at = now_utc()
+        await dismiss_stage_message(db, chat, stage, "stage_card")
         await stage_job(db, chat, stage, "stage_zip")
         if stage.number == stage.stage_count:
             project.status = "completed"

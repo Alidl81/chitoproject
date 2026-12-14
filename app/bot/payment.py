@@ -19,6 +19,7 @@ from app.config import settings
 from app.models import (
     AdminUser,
     Conversation,
+    ConversationMessage,
     OrderResolution,
     OutboxMessage,
     PaymentStage,
@@ -89,6 +90,9 @@ async def submit_receipt(db: AsyncSession, project: Project, stage: PaymentStage
     stage.receipt_key = document.stored_key
     stage.status = "receipt_pending"
     project.updated_at = now_utc()
+    customer = await db.get(Conversation, project.conversation_id)
+    if customer and customer.customer_id == project.customer_id and customer.admin_id is None:
+        await stage_screen(db, customer, stage, f"رسید مرحلهٔ {stage.number} ثبت شد و در انتظار بررسیه.")
     db.add(ProjectEvent(project_id=project.id, actor_type="customer", actor_id=project.customer_id,
                         event_type="stage_receipt", note=f"رسید مرحلهٔ {stage.number} برای بررسی ثبت شد.", private=True))
     owners = await db.scalars(select(AdminUser).where(AdminUser.active.is_(True), AdminUser.role == "owner"))
@@ -170,11 +174,77 @@ async def owned_stage(db: AsyncSession, chat: Conversation, stage_id: str, versi
     return (await db.execute(query)).one_or_none()
 
 
+async def _stage_message(db: AsyncSession, chat: Conversation, stage: PaymentStage, operation: str) -> OutboxMessage | None:
+    return await db.scalar(select(OutboxMessage).where(
+        OutboxMessage.dedupe_key == f"{operation}:{stage_payload(stage)}",
+        OutboxMessage.conversation_id == chat.id, OutboxMessage.platform == chat.platform,
+        OutboxMessage.chat_id == chat.chat_id,
+    ).with_for_update())
+
+
+async def _cancel_unsent_note(db: AsyncSession, row: OutboxMessage) -> None:
+    if row.operation == "stage_note" and row.status in {"pending", "processing"} and row.transcript_message_id:
+        entry = await db.get(ConversationMessage, row.transcript_message_id)
+        if entry and entry.conversation_id == row.conversation_id:
+            entry.metadata_json = {**(entry.metadata_json or {}), "delivery_status": "canceled"}
+
+
+async def dismiss_stage_message(db: AsyncSession, chat: Conversation, stage: PaymentStage, operation: str) -> None:
+    """Retire only a bot-owned preview or payment prompt, never a delivery or the main menu."""
+    if operation not in {"stage_video", "stage_card"}:
+        raise ValueError("not a transient stage message")
+    row = await _stage_message(db, chat, stage, operation)
+    if not row:
+        return
+    await _cancel_unsent_note(db, row)
+    row.status, row.lease_until = "canceled", None
+    message_id = row.provider_message_id
+    row.provider_message_id = None
+    if message_id and message_id != chat.ui_message_id:
+        db.add(OutboxMessage(
+            dedupe_key=f"clear:{row.id}:{message_id}", platform=chat.platform, chat_id=chat.chat_id,
+            conversation_id=chat.id, operation="stage_clear", provider_message_id=message_id, body=operation,
+        ))
+
+
+async def stage_screen(db: AsyncSession, chat: Conversation, stage: PaymentStage,
+                       text: str | None = None, keyboard=None) -> None:
+    """One reusable payment message per conversation, stage and revision.
+
+    The card itself is rendered only when sending and never stored in the transcript.
+    """
+    row = await _stage_message(db, chat, stage, "stage_card")
+    if row is None:
+        row = OutboxMessage(
+            dedupe_key=f"stage_card:{stage_payload(stage)}", platform=chat.platform, chat_id=chat.chat_id,
+            conversation_id=chat.id, body=stage_payload(stage),
+        )
+        db.add(row)
+    else:
+        await _cancel_unsent_note(db, row)
+    row.operation = "stage_note" if text else "stage_card"
+    row.keyboard = keyboard
+    row.transcript_message_id = None
+    row.status, row.attempts, row.next_attempt_at = "pending", 0, now_utc()
+    row.lease_until, row.last_error, row.sent_at = None, None, None
+    if text:
+        entry = ConversationMessage(conversation_id=chat.id, direction="outbound", actor_label="پرداخت",
+                                    content=text, metadata_json={"delivery_status": "queued"})
+        db.add(entry)
+        await db.flush()
+        row.transcript_message_id = entry.id
+
+
 async def stage_job(db: AsyncSession, chat: Conversation, stage: PaymentStage, operation: str) -> None:
+    if operation == "stage_card":
+        await stage_screen(db, chat, stage)
+        return
     key = f"{operation}:{stage_payload(stage)}"
-    old = await db.scalar(select(OutboxMessage).where(OutboxMessage.dedupe_key == key))
+    old = await _stage_message(db, chat, stage, operation)
     if old:
-        if old.status in {"failed", "canceled"} or (old.status == "sent" and operation in {"stage_video", "stage_card", "stage_zip", "stage_secret"}):
+        if operation == "stage_video" and old.status == "sent":
+            await dismiss_stage_message(db, chat, stage, operation)
+        if old.status in {"failed", "canceled"} or (old.status == "sent" and operation in {"stage_zip", "stage_secret"}):
             old.status, old.attempts, old.next_attempt_at = "pending", 0, now_utc()
         return
     db.add(OutboxMessage(

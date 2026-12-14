@@ -38,6 +38,7 @@ from app.models import (
     ConversationMessage,
     IncomingUpdate,
     OutboxMessage,
+    PaymentStage,
     PollerLease,
     Project,
     ProjectDelivery,
@@ -224,6 +225,55 @@ async def _claim_outbox(limit: int = 100) -> list[int]:
         return ids
 
 
+async def _update_payment_message(adapter, row, text, keyboard):
+    message_id = getattr(row, "provider_message_id", None)
+    if message_id:
+        try:
+            await adapter.edit_message_text(row.chat_id, message_id, text, keyboard or [])
+            return message_id
+        except ProviderError as exc:
+            if not exc.permanent or exc.retry_after:
+                raise
+            # A missing or no longer editable message needs a replacement.
+            try:
+                deleted = await adapter.delete_message(row.chat_id, message_id)
+            except ProviderError as delete_error:
+                if not delete_error.permanent or delete_error.retry_after:
+                    raise
+                deleted = False
+            if not deleted:
+                try:
+                    await adapter.clear_keyboard(row.chat_id, message_id)
+                except ProviderError as clear_error:
+                    if not clear_error.permanent or clear_error.retry_after:
+                        raise
+    return await adapter.send_message(row.chat_id, text, keyboard)
+
+
+async def _clear_stage_message(adapter, row, conversation) -> bool:
+    message_id = row.provider_message_id
+    if (not conversation or conversation.chat_id != row.chat_id or conversation.platform != row.platform
+            or not message_id or message_id == conversation.ui_message_id
+            or row.body not in {"stage_card", "stage_video"}):
+        raise ProviderError("invalid_cleanup_target", permanent=True)
+    try:
+        if await adapter.delete_message(row.chat_id, message_id):
+            return True
+    except ProviderError as exc:
+        if not exc.permanent or exc.retry_after:
+            raise
+    # Older messages may be editable but no longer deletable.
+    if row.body == "stage_card":
+        try:
+            await adapter.edit_message_text(row.chat_id, message_id, "این پیام پرداخت دیگر فعال نیست.", [])
+            return False
+        except ProviderError as exc:
+            if not exc.permanent or exc.retry_after:
+                raise
+    await adapter.clear_keyboard(row.chat_id, message_id)
+    return False
+
+
 async def _send_stage_job(db, adapter, row, conversation):
     stage_id, _, version = row.body.partition(":")
     pair = await owned_stage(db, conversation, stage_id, int(version), lock=False) if conversation and version.isdecimal() else None
@@ -234,6 +284,8 @@ async def _send_stage_job(db, adapter, row, conversation):
     operation = row.operation
     if conversation.chat_id != row.chat_id or getattr(row, "platform", conversation.platform) != conversation.platform:
         raise ProviderError("stage_recipient_changed", permanent=True)
+    if getattr(row, "provider_message_id", None) and row.provider_message_id == conversation.ui_message_id:
+        raise ProviderError("invalid_payment_target", permanent=True)
     if operation == "stage_video" and stage.status == "preview_pending":
         keyboard = [[{"text": "عملکرد تأیید شد", "callback_data": f"c:pa:{payload}", "style": "success"}]]
         if stage.revision_requests < 2:
@@ -247,21 +299,25 @@ async def _send_stage_job(db, adapter, row, conversation):
                 for key, label in PRICE_LABELS.items():
                     if stage.amount_breakdown.get(key):
                         caption += f"\n{label}: {stage.amount_breakdown[key]:,} تومان"
-        await adapter.send_preview_video(row.chat_id, asset_path(stage.preview_key), caption, keyboard)
-        return
+        return await adapter.send_preview_video(row.chat_id, asset_path(stage.preview_key), caption, keyboard)
+    if operation == "stage_note" and not stage.website_checkout and stage.status in {"awaiting_payment", "receipt_pending"}:
+        entry = await db.get(ConversationMessage, row.transcript_message_id) if row.transcript_message_id else None
+        if not entry or entry.conversation_id != conversation.id or entry.direction != "outbound":
+            raise ProviderError("stage_note_unavailable", permanent=True)
+        return await _update_payment_message(adapter, row, entry.content, row.keyboard)
     if operation == "stage_card" and not stage.website_checkout and stage.status == "awaiting_payment" and stage_configured(conversation.platform, stage):
         if project.status != "in_progress" or await cancel_pending(db, project.id) or (stage.deadline and is_expired(stage)):
             raise ProviderError("payment_expired", permanent=True)
         card = card_number()
         deadline = stage.deadline or now_utc() + PAYMENT_WINDOW
-        await adapter.send_message(
-            row.chat_id, f"مبلغ: {stage.amount_toman:,} تومان\nشماره کارت: {card}\nبه نام: {card_holder()}\nمهلت پرداخت: {format_local(deadline)} (به وقت تهران)",
+        message_id = await _update_payment_message(
+            adapter, row, f"مرحلهٔ {stage.number} · {project.public_id}\nمبلغ: {stage.amount_toman:,} تومان\nشماره کارت: {card}\nبه نام: {card_holder()}\nمهلت پرداخت: {format_local(deadline)} (به وقت تهران)",
             [[{"text": "کپی شماره کارت", "copy_text": {"text": card}}],
              [{"text": "ارسال رسید", "callback_data": f"c:pe:{payload}"}]],
         )
         if stage.deadline is None:
             stage.deadline = deadline
-        return
+        return message_id
     if verified(stage) and project.status in {"in_progress", "completed"}:
         if await fully_refunded(db, stage.id):
             raise ProviderError("stage_refunded", permanent=True)
@@ -291,14 +347,24 @@ async def _dispatch_outbox(row_id: int, adapters: dict[str, BotAdapter]) -> bool
             return False
         adapter = adapters.get(row.platform)
         if adapter is None:
-            await _defer_outbox(session, row, "connector_unavailable", 300, permanent=False)
+            _defer_outbox(session, row, "connector_unavailable", 300, permanent=False)
             await session.commit()
             return False
+        if row.operation in {"stage_video", "stage_card", "stage_note"}:
+            # Serialize sends with receipt review. Re-read a claimed job in case the
+            # customer or owner replaced it while it was waiting for this lock.
+            await session.scalar(select(PaymentStage.id).where(
+                PaymentStage.id == row.body.partition(":")[0],
+            ).with_for_update())
+            await session.refresh(row)
+            if row.status != "processing":
+                return False
         conversation = await session.get(Conversation, row.conversation_id)
         transcript = await session.get(ConversationMessage, row.transcript_message_id) if row.transcript_message_id else None
         try:
             message_id = row.provider_message_id
             operation = row.operation
+            deleted = False
             if row.use_as_ui and conversation:
                 if row.force_send:
                     operation = "send"
@@ -322,7 +388,12 @@ async def _dispatch_outbox(row_id: int, adapters: dict[str, BotAdapter]) -> bool
                     row.status, row.lease_until = "canceled", None
                     await session.commit()
                     return False
-            if operation in {"stage_video", "stage_card", "stage_zip", "stage_secret"}:
+            if operation in {"stage_video", "stage_card", "stage_note"}:
+                message_id = await _send_stage_job(session, adapter, row, conversation)
+                row.provider_message_id = message_id
+            elif operation == "stage_clear":
+                deleted = await _clear_stage_message(adapter, row, conversation)
+            elif operation in {"stage_zip", "stage_secret"}:
                 await _send_stage_job(session, adapter, row, conversation)
             elif operation == "send":
                 sent_id = await adapter.send_message(row.chat_id, row.body, row.keyboard)
@@ -412,7 +483,7 @@ async def _dispatch_outbox(row_id: int, adapters: dict[str, BotAdapter]) -> bool
                 meta = dict(transcript.metadata_json or {})
                 meta["delivery_status"] = "sent"
                 transcript.metadata_json = meta
-                if operation in {"send", "edit", "document", "final_file", "review_file"}:
+                if operation in {"send", "edit", "document", "final_file", "review_file", "stage_note"}:
                     if transcript.provider_message_id != message_id and message_id:
                         current_revision = await session.scalar(select(func.max(ConversationMessage.revision)).where(
                             ConversationMessage.conversation_id == transcript.conversation_id,
@@ -421,7 +492,7 @@ async def _dispatch_outbox(row_id: int, adapters: dict[str, BotAdapter]) -> bool
                         ))
                         transcript.revision = int(current_revision or 0) + 1
                     transcript.provider_message_id = message_id
-            if row.operation == "delete":
+            if row.operation == "delete" or deleted:
                 await session.execute(
                     sql_update(ConversationMessage)
                     .where(
@@ -477,7 +548,8 @@ async def process_outbox_batch(adapters: dict[str, BotAdapter]) -> int:
                 else:
                     async with SessionLocal() as session:
                         current = await session.get(OutboxMessage, row_id)
-                        should_pause = bool(current and current.status in {"pending", "processing"})
+                        should_pause = bool(current and current.operation != "stage_clear"
+                                            and current.status in {"pending", "processing"})
                         if should_pause:
                             await session.execute(
                                 sql_update(OutboxMessage)

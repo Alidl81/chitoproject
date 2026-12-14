@@ -33,11 +33,13 @@ from app.bot.payment import (
     PAYMENT_WINDOW,
     REVISIONS_PER_STAGE,
     cancel_pending,
+    dismiss_stage_message,
     is_expired,
     owned_stage,
     stage_configured,
     stage_job,
     stage_payload,
+    stage_screen,
     submit_receipt,
     verified,
 )
@@ -1106,7 +1108,10 @@ async def _stage_action(db: AsyncSession, chat: Conversation, action: str, stage
         await _queue_ui(db, chat, "این مرحله برای دانلود در دسترس نیست. وضعیت پرداخت را در پنل بررسی کن.",
                         [[_button("پیگیری", "c:projects")]], update)
         return
-    if action in {"pa", "pc"} and (project.status != "in_progress" or await cancel_pending(db, project.id)):
+    show_card = action in {"ps", "pb", "pc"} and stage.status == "awaiting_payment" and not stage.website_checkout
+    if (action == "pa" or show_card) and (project.status != "in_progress" or await cancel_pending(db, project.id)):
+        if show_card:
+            await dismiss_stage_message(db, chat, stage, "stage_card")
         await _queue_ui(db, chat, "ابتدا درخواست لغو باید بررسی شود.", [[_button("پیگیری", "c:projects")]], update)
         return
     back = [_button("بازگشت", "c:projects")]
@@ -1126,20 +1131,24 @@ async def _stage_action(db: AsyncSession, chat: Conversation, action: str, stage
             keyboard.append([_button("ارسال فایل در این گفتگو", f"c:pk:{payload}")])
         await _queue_ui(db, chat, text, [*keyboard, back], update)
         return
+    if show_card:
+        if stage.deadline and is_expired(stage):
+            await stage_screen(db, chat, stage,
+                               f"مهلت مرحلهٔ {stage.number} گذشته. اگه قبلاً واریز کردی، رسید رو بفرست. در غیر این صورت با پشتیبانی هماهنگ کن.",
+                               [[_button("ارسال رسید", f"c:pe:{payload}")]])
+        else:
+            await stage_job(db, chat, stage, "stage_card")
+        return
     if action == "ps":
         if stage.status == "paid":
             keyboard = [[_button("دریافت فایل و رمز", f"c:pk:{payload}", style="success")], back]
             text = "پرداخت تأیید شده؛ فایل این مرحله آماده است."
-        elif stage.status in {"awaiting_payment", "receipt_pending"}:
-            keyboard = [[_button("ارسال رسید", f"c:pe:{payload}")], back] if stage.status == "awaiting_payment" else [back]
-            if (not stage.deadline or not is_expired(stage)) and stage.status == "awaiting_payment":
-                keyboard[0].append(_button("نمایش شماره کارت", f"c:pc:{payload}"))
-            text = "رسید در انتظار بررسیه." if stage.status == "receipt_pending" else "پرداخت این مرحله در انتظار تأییده."
-            if stage.status == "awaiting_payment" and stage.deadline and is_expired(stage):
-                text = "مهلت گذشته. اگه قبلاً واریز کردی، رسید رو بفرست؛ در غیر این صورت با پشتیبانی هماهنگ کن."
+        elif stage.status == "receipt_pending":
+            await stage_screen(db, chat, stage, f"رسید مرحلهٔ {stage.number} ثبت شد و در انتظار بررسیه.")
+            return
         elif stage.status == "preview_pending":
             await stage_job(db, chat, stage, "stage_video")
-            keyboard, text = [back], "پیش‌نمایش و دکمه‌های بررسی در همین گفتگوست."
+            return
         else:
             keyboard, text = [back], "تیم در حال بررسی اصلاحاته."
         await _queue_ui(db, chat, text, keyboard, update)
@@ -1151,31 +1160,32 @@ async def _stage_action(db: AsyncSession, chat: Conversation, action: str, stage
         if not preview_sent:
             await _queue_ui(db, chat, "اول پیش‌نمایش این نسخه رو ببین.", [[_button("پیش‌نمایش", f"c:ps:{payload}")]], update)
             return
+        await dismiss_stage_message(db, chat, stage, "stage_video")
         stage.status = "awaiting_payment"
         if stage.website_checkout:
+            if chat.state == "stage_revision":
+                chat.state, chat.draft_data = "home", {}
             stage.deadline = now_utc() + PAYMENT_WINDOW
             await _queue_ui(db, chat, "پیش‌نمایش تأیید شد. پرداخت و دریافت فایل از صفحهٔ سفارش.", [
                 [_button("صفحهٔ سفارش", url=order_link(stage))], back,
             ], update)
             return
+        if chat.state == "stage_revision":
+            await _show_home(db, chat, update)
         await stage_job(db, chat, stage, "stage_card")
-        await _queue_ui(db, chat, "تأیید شد. اطلاعات واریز و دکمهٔ ارسال رسید در پیام جداگانه می‌رسه.", [back], update)
-        return
-    if action == "pc" and stage.status == "awaiting_payment" and (not stage.deadline or not is_expired(stage)):
-        await stage_job(db, chat, stage, "stage_card")
-        await _queue_ui(db, chat, "اطلاعات پرداخت در صف ارساله.", [[_button("ارسال رسید", f"c:pe:{payload}")], back], update)
         return
     if action == "pr" and stage.status == "preview_pending" and stage.revision_requests < REVISIONS_PER_STAGE:
         chat.state = "stage_revision"
         chat.draft_data = {"stage_id": stage_id, "stage_version": version}
         await _queue_ui(db, chat, f"اصلاح {stage.revision_requests + 1} از ۲: همهٔ ایرادها و نتیجه‌ای که می‌خوای رو دقیق و یکجا بنویس.",
-                        [[_button("انصراف", f"c:ps:{payload}")]], update)
+                        [[_button("انصراف", "c:home")]], update)
         return
     if action == "pe" and stage.status == "awaiting_payment" and stage.deadline is not None:
         chat.state = "stage_receipt"
         chat.draft_data = {"stage_id": stage_id, "stage_version": version}
         detail = "اگه قبلاً پرداخت کردی، رسید همون پرداخت رو بفرست." if is_expired(stage) else "عکس یا PDF رسید رو بفرست."
-        await _queue_ui(db, chat, detail, [[_button("انصراف", "c:home")]], update)
+        await stage_screen(db, chat, stage, f"مرحلهٔ {stage.number} · {project.public_id}\n{detail}",
+                           [[_button("انصراف", f"c:pb:{payload}")]])
         return
     if action == "pk" and stage.status == "paid" and stage.verified_at:
         await stage_job(db, chat, stage, "stage_zip")
@@ -1202,6 +1212,7 @@ async def _stage_input(db: AsyncSession, adapter: BotAdapter, chat: Conversation
             await _queue_ui(db, chat, "ایرادها و نتیجه‌ای که انتظار داری رو دقیق و یکجا بنویس.",
                             [[_button("انصراف", "c:home")]], update)
             return
+        await dismiss_stage_message(db, chat, stage, "stage_video")
         stage.revision_requests += 1
         stage.status = "changes_requested"
         db.add(ProjectEvent(project_id=project.id, actor_type="customer", actor_id=chat.customer_id,
@@ -1216,9 +1227,10 @@ async def _stage_input(db: AsyncSession, adapter: BotAdapter, chat: Conversation
         await db.refresh(project, with_for_update=True)
         await submit_receipt(db, project, stage, document)
     except (ValueError, OSError, ProviderError):
-        await _queue_ui(db, chat, "رسید رو به شکل عکس یا PDF بفرست.", [[_button("انصراف", "c:home")]], update)
+        await stage_screen(db, chat, stage, f"رسید مرحلهٔ {stage.number} رو به شکل عکس یا PDF بفرست.",
+                           [[_button("انصراف", f"c:pb:{stage_payload(stage)}")]])
         return
-    await _show_home(db, chat, update, notice="رسید ثبت شد و در انتظار بررسیه.")
+    chat.state, chat.draft_data = "home", {}
 
 
 async def handle_update(db: AsyncSession, platform: str, update: dict[str, Any], adapter: BotAdapter) -> None:
@@ -1260,8 +1272,19 @@ async def handle_update(db: AsyncSession, platform: str, update: dict[str, Any],
         inbound = await _archive_inbound(db, conversation, update, message, user, edited="edited_message" in update)
         await db.flush()
 
+    data = str(callback.get("data", ""))[:64] if callback else ""
+    if not staff and conversation.state == "stage_receipt":
+        draft = conversation.draft_data or {}
+        stage_id, version = draft.get("stage_id", ""), draft.get("stage_version", 0)
+        same_screen = data in {f"c:{action}:{stage_id}:{version}" for action in ("pe", "pb", "ps", "pc")}
+        navigating = callback and not same_screen and not data.startswith("c:pb:")
+        if navigating or is_start or message_text.strip().casefold() in {"/menu", "/help", "/cancel"}:
+            pair = await owned_stage(db, conversation, stage_id, version)
+            if pair and pair[0].status == "awaiting_payment":
+                await dismiss_stage_message(db, conversation, pair[0], "stage_card")
+            conversation.state, conversation.draft_data = "home", {}
+
     if callback:
-        data = str(callback.get("data", ""))[:64]
         await _archive_event(db, conversation, _label(user), _callback_description(data), update)
         if data in {"c:home", "a:home"}:
             if not staff:
@@ -1450,9 +1473,13 @@ async def handle_update(db: AsyncSession, platform: str, update: dict[str, Any],
                 except ProviderError:
                     pass
             return
-        if not staff and (match := re.fullmatch(r"c:(ps|pa|pr|pc|pe|pk):([a-f0-9-]{36}):([0-9]{1,5})", data)):
+        if not staff and (match := re.fullmatch(r"c:(ps|pa|pr|pc|pe|pb|pk):([a-f0-9-]{36}):([0-9]{1,5})", data)):
             action, stage_id, version = match.groups()
-            if conversation.state in {"stage_receipt", "stage_revision"}:
+            if action == "pb" and (conversation.state != "stage_receipt" or conversation.draft_data != {
+                "stage_id": stage_id, "stage_version": int(version),
+            }):
+                return
+            if conversation.state == "stage_receipt" or (conversation.state == "stage_revision" and action != "pa"):
                 conversation.state, conversation.draft_data = "home", {}
             await _stage_action(db, conversation, action, stage_id, int(version), update)
             return
