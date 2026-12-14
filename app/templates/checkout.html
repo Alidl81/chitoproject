@@ -33,14 +33,23 @@
       <h1 id="order-title">{{ stage.title }}</h1>
       <p>{{ project.title }} · <bdi>{{ project.public_id }}</bdi></p>
       <dl><dt>مبلغ این مرحله</dt><dd>{{ '{:,}'.format(stage.amount_toman) }} تومان</dd>
+      {% if stage.amount_breakdown and 'project' not in stage.amount_breakdown or stage.amount_breakdown|length > 1 %}
+        {% for key, label in price_labels.items() %}{% if stage.amount_breakdown.get(key) %}
+        <dt>{{ label }}</dt><dd>{{ '{:,}'.format(stage.amount_breakdown[key]) }} تومان</dd>
+        {% endif %}{% endfor %}
+      {% endif %}
       {% if deadline and not paid %}<dt>مهلت پرداخت (تهران)</dt><dd>{{ deadline }}</dd>{% endif %}
       {% if paid %}<dt>شماره پیگیری</dt><dd><bdi>{{ stage.gateway_reference }}</bdi></dd>{% endif %}</dl>
-      {% if paid %}
+      {% if refunded %}
+      <p role="status">بازپرداخت کامل این مرحله ثبت شد.</p>
+      <a class="header-link" href="/account/projects/{{ project.public_id }}#resolution">مشاهدهٔ شمارهٔ پیگیری بازپرداخت</a>
+      {% elif paid %}
       <p role="status" class="success">پرداخت تأیید شد. فایل این مرحله آمادهٔ دانلود است.</p>
       <a class="button" href="/orders/{{ stage.id }}/download">دانلود فایل پروژه</a>
       <p>فایل ZIP را با برنامه‌ای مثل 7-Zip باز کن و در کادر رمز، کد زیر را وارد کن.</p>
       <div class="copy"><code id="archive-password" dir="ltr">{{ password }}</code><button type="button" id="copy-password" hidden>کپی رمز</button></div>
       <small id="copy-status" role="status"></small>
+      <a class="header-link" href="/account/projects/{{ project.public_id }}#resolution">لغو یا پیگیری بازپرداخت در پنل مشتری</a>
       {% else %}
       {% if result == 'unavailable' or not merchant_ready %}
         <p role="status">درگاه پرداخت فعلاً در دسترس نیست. بعداً به همین سفارش برگرد.</p>
@@ -52,16 +61,21 @@
         <p>بعد از تأیید پرداخت، لینک دانلود و رمز در همین صفحه نمایش داده می‌شه.</p>
       {% endif %}
       {% if payable %}
+      {% if result == 'terms' %}<p role="alert">قبل از پرداخت شرایط سفارش را مطالعه کن و تأیید را علامت بزن.</p>{% endif %}
+      {% include "order_refund_terms.html" %}
       <form method="post" action="/orders/{{ stage.id }}/pay">
+        <label class="terms-accept"><input type="checkbox" name="terms" value="{{ terms_version }}" required> شرایط لغو و بازپرداخت را خواندم.</label>
         <button>{{ 'ادامهٔ پرداخت در زرین‌پال' if stage.gateway_authority else 'پرداخت در زرین‌پال' }}</button>
       </form>
       {% endif %}
+      {% if cancellation_pending %}<p role="status">درخواست لغو در حال بررسی است. شروع پرداخت تا مشخص شدن نتیجه متوقف شده.</p>{% endif %}
       {% if stage.gateway_authority and merchant_ready %}
       <form method="post" action="/orders/{{ stage.id }}/verify">
         <button class="secondary">بررسی دوبارهٔ پرداخت</button>
       </form>
       {% endif %}
       {% endif %}
+      {% if paid and stage.terms_version %}{% include "order_refund_terms.html" %}{% endif %}
     {% endif %}
   </article>
 </main>

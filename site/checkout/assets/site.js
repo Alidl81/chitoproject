@@ -15,8 +15,8 @@
 
     function apply(theme) {
       root.dataset.theme = theme;
-      button.setAttribute("aria-label", theme === "dark" ? "فعال‌کردن تم روشن" : "فعال‌کردن تم تیره");
-      meta.content = theme === "dark" ? "#100e18" : "#fbf9ff";
+      button?.setAttribute("aria-label", theme === "dark" ? "فعال‌کردن تم روشن" : "فعال‌کردن تم تیره");
+      if (meta) meta.content = theme === "dark" ? "#100e18" : "#fbf9ff";
     }
 
     function remember(theme) {
@@ -26,12 +26,12 @@
     }
 
     apply(root.dataset.theme);
-    button.hidden = false;
+    if (button) button.hidden = false;
     scheme.addEventListener("change", (event) => {
       if (!explicit) apply(event.matches ? "light" : "dark");
     });
 
-    button.addEventListener("click", async () => {
+    button?.addEventListener("click", async () => {
       if (switching) return;
       const theme = root.dataset.theme === "dark" ? "light" : "dark";
       if (!document.startViewTransition || reducedMotion.matches) {
@@ -61,11 +61,13 @@
       }
     });
 
+    const editableCopy = document.querySelectorAll("[data-content]");
+    if (!editableCopy.length) return;
     fetch("/site-content.json", { credentials: "omit" })
       .then((response) => response.ok ? response.json() : null)
       .then((content) => {
         if (!content) return;
-        document.querySelectorAll("[data-content]").forEach((element) => {
+        editableCopy.forEach((element) => {
           const value = content[element.dataset.content];
           if (typeof value === "string" && value && value !== element.textContent) {
             element.textContent = value;

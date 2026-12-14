@@ -7,6 +7,7 @@
   <form method="get" action="/admin/projects" class="filter-bar">
     <label class="search-field"><span>⌕</span><input name="q" value="{{ search }}" placeholder="جست‌وجو با عنوان یا شناسه"></label>
     <select name="status"><option value="">همهٔ وضعیت‌ها</option>{% for code, label in status_labels.items() %}<option value="{{ code }}" {% if selected_status == code %}selected{% endif %}>{{ label }}</option>{% endfor %}</select>
+    {% if can_archive %}<select name="resolution" aria-label="درخواست لغو یا بازپرداخت"><option value="">همهٔ سفارش‌ها</option><option value="open" {% if resolution_filter == 'open' %}selected{% endif %}>دارای درخواست لغو یا بازپرداخت باز</option></select>{% endif %}
     <button class="button secondary" type="submit">اعمال فیلتر</button>
   </form>
   {% if items %}
@@ -26,6 +27,6 @@
   {% for project in items %}<tr>
   {% if can_review or can_archive %}<td><input type="checkbox" form="project-actions" name="project_ids" value="{{ project.id }}" aria-label="{{ project.title }}"></td>{% endif %}<td><a class="table-title" href="/admin/projects/{{ project.id }}">{{ project.title }}</a><small class="table-sub">{{ project.description[:100] }}{% if project.description|length > 100 %}…{% endif %}</small></td><td><span class="mono">{{ project.public_id }}</span></td><td><span class="status-pill status-{{ project.status }}">{{ status_labels.get(project.status, project.status) }}</span></td><td>{{ format_local(project.updated_at) }}</td><td><a class="icon-link" href="/admin/projects/{{ project.id }}" aria-label="باز کردن پروژه">←</a></td></tr>{% endfor %}
   </tbody></table></div>{% else %}<div class="empty-state"><span>⌕</span><b>موردی پیدا نشد</b><p>فیلترها را تغییر دهید یا بعداً دوباره سر بزنید.</p></div>{% endif %}
-  {% if total > 30 %}<div class="pagination"><span>صفحهٔ {{ page }}</span>{% if page > 1 %}<a class="button small secondary" href="?page={{ page - 1 }}&q={{ search }}&status={{ selected_status }}">قبلی</a>{% endif %}{% if total > page * 30 %}<a class="button small secondary" href="?page={{ page + 1 }}&q={{ search }}&status={{ selected_status }}">بعدی</a>{% endif %}</div>{% endif %}
+  {% if total > 30 %}<div class="pagination"><span>صفحهٔ {{ page }}</span>{% if page > 1 %}<a class="button small secondary" href="?page={{ page - 1 }}&q={{ search|urlencode }}&status={{ selected_status|urlencode }}&resolution={{ resolution_filter|urlencode }}">قبلی</a>{% endif %}{% if total > page * 30 %}<a class="button small secondary" href="?page={{ page + 1 }}&q={{ search|urlencode }}&status={{ selected_status|urlencode }}&resolution={{ resolution_filter|urlencode }}">بعدی</a>{% endif %}</div>{% endif %}
 </section>
 {% endblock %}

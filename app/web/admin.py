@@ -51,6 +51,7 @@ from app.models import (
     ConversationMessage,
     ConversationRead,
     Customer,
+    OrderResolution,
     OutboxMessage,
     PaymentStage,
     PlatformIdentity,
@@ -59,6 +60,12 @@ from app.models import (
     ProjectDeliveryFile,
     ProjectEvent,
     new_id,
+)
+from app.order_resolution import (
+    REFUND_LABELS,
+    RESOLUTION_STATUSES,
+    calculate_refund,
+    full_refund_condition,
 )
 from app.permissions import Role, has_permission, role_label
 from app.security import (
@@ -197,9 +204,15 @@ async def dashboard(request: Request, db: AsyncSession = Depends(get_session)):
     total_customers = int(await db.scalar(select(func.count(func.distinct(Project.customer_id))).where(*scope)) or 0)
     recent = list(await db.scalars(select(Project).where(*scope).order_by(Project.updated_at.desc()).limit(8)))
     members = int(await db.scalar(select(func.count(AdminUser.id)).where(AdminUser.active.is_(True))) or 0) if has_permission(admin.role, "team.invite") else None
+    resolutions_pending = None
+    if has_permission(admin.role, "projects.manage"):
+        resolutions_pending = await db.scalar(select(func.count(OrderResolution.id)).join(Project).where(
+            OrderResolution.status.in_(("pending", "approved")), Project.archived_at.is_(None),
+        ))
     return _page(request, "dashboard.html", admin, auth, total=total, counts=counts,
                  active_projects=active_projects, total_customers=total_customers,
-                 recent=recent, status_labels=STATUS_LABELS, members=members, unread=unread)
+                 recent=recent, status_labels=STATUS_LABELS, members=members, unread=unread,
+                 resolutions_pending=resolutions_pending)
 
 
 @router.get("/stats")
@@ -260,16 +273,21 @@ async def stats_chart(request: Request, db: AsyncSession = Depends(get_session),
 
 @router.get("/projects")
 async def projects_page(request: Request, db: AsyncSession = Depends(get_session),
-                        status: str = "", q: str = "", page: int = 1):
+                        status: str = "", q: str = "", page: int = 1, resolution: str = ""):
     guard = await _guard(request, db, "projects.read")
     if not isinstance(guard, tuple):
         return guard
     admin, auth = guard
+    can_manage = has_permission(admin.role, "projects.manage")
     query = select(Project).where(Project.archived_at.is_(None))
     if admin.role == Role.CONTRIBUTOR.value:
         query = query.where(Project.assigned_admin_id == admin.id)
     if status in STATUS_LABELS:
         query = query.where(Project.status == status)
+    if resolution == "open" and can_manage:
+        query = query.where(select(OrderResolution.id).where(
+            OrderResolution.project_id == Project.id, OrderResolution.status.in_(("pending", "approved")),
+        ).exists())
     if q.strip():
         needle = f"%{q.strip()[:80]}%"
         query = query.where(or_(Project.title.ilike(needle), Project.public_id.ilike(needle)))
@@ -279,7 +297,7 @@ async def projects_page(request: Request, db: AsyncSession = Depends(get_session
     items = list((await db.scalars(query.order_by(Project.updated_at.desc()).offset((page - 1) * 30).limit(30))).all())
     return _page(request, "projects.html", admin, auth, items=items, total=total,
                  status_labels=STATUS_LABELS, selected_status=status, search=q, page=page,
-                 page_count=page_count, can_archive=has_permission(admin.role, "projects.manage"),
+                 page_count=page_count, can_archive=can_manage, resolution_filter=resolution if can_manage else "",
                  can_review=has_permission(admin.role, "projects.review"))
 
 
@@ -355,17 +373,76 @@ async def project_detail(project_id: str, request: Request, db: AsyncSession = D
     stages = list(await db.scalars(select(PaymentStage).where(
         PaymentStage.project_id == project.id,
     ).order_by(PaymentStage.number)))
+    resolutions = list(await db.scalars(select(OrderResolution).where(OrderResolution.project_id == project.id)
+                                        .order_by(OrderResolution.created_at.desc())))
     return _page(request, "project_detail.html", admin, auth, project=project, customer=customer,
                  stages=stages, stage_available=bool(conversation and configured_for(conversation.platform)),
+                 resolutions=resolutions, resolution_statuses=RESOLUTION_STATUSES, refund_labels=REFUND_LABELS,
                  deliveries=deliveries, delivery_files=delivery_files, conversation=conversation, transcript=transcript, transcript_files=transcript_files, events=events, attachments=attachments,
                  members=members, status_labels=STATUS_LABELS, can_manage=has_permission(admin.role, "projects.manage"),
                  can_reply=has_permission(admin.role, "messages.reply"), can_review=has_permission(admin.role, "projects.review"))
+
+
+@router.post("/projects/{project_id}/resolutions/{resolution_id}")
+async def review_resolution(project_id: str, resolution_id: str, request: Request,
+                            action: str = Form(""), decision: str = Form(""), costs: int = Form(0),
+                            note: str = Form(""), outside_right: str = Form(""), reference: str = Form(""),
+                            db: AsyncSession = Depends(get_session)):
+    guard = await _guard(request, db, "projects.manage", post=True)
+    if not isinstance(guard, tuple):
+        return guard
+    admin, _ = guard
+    target = f"/admin/projects/{project_id}"
+    project = await db.get(Project, project_id, with_for_update=True)
+    item = await db.get(OrderResolution, resolution_id, with_for_update=True)
+    note = note.strip()
+    if not project or not item or item.project_id != project.id or len(note) > 1000:
+        return redirect(target, "resolution-invalid")
+    if item.status == "pending" and action == "approve" and item.stage_id:
+        stage = await db.get(PaymentStage, item.stage_id)
+        if not stage or stage.project_id != project.id or not stage.website_checkout or stage.status != "paid" or not stage.verified_at or not stage.gateway_reference:
+            return redirect(target, "resolution-invalid")
+        if decision != "full" and (outside_right != "yes" or not note or costs <= 0):
+            return redirect(target, "resolution-invalid")
+        try:
+            item.refund_toman = calculate_refund(stage.amount_toman, decision, costs)
+        except ValueError:
+            return redirect(target, "resolution-invalid")
+        item.decision, item.review_note, item.status = decision, note, "approved"
+    elif item.status == "approved" and action == "record":
+        reference = reference.strip()
+        if not re.fullmatch(r"[A-Za-z0-9۰-۹_-]{5,80}", reference):
+            return redirect(target, "resolution-invalid")
+        item.refund_reference, item.status = reference, "refunded"
+    elif item.status == "pending" and not item.stage_id and action == "cancel":
+        charged_or_open = await db.scalar(select(PaymentStage.id).where(
+            PaymentStage.project_id == project.id,
+            ((PaymentStage.status == "paid") & ~full_refund_condition())
+            | ((PaymentStage.status != "paid") & PaymentStage.gateway_authority.is_not(None)),
+        ).limit(1))
+        if charged_or_open or project.archived_at or "canceled" not in _available_statuses(project, admin):
+            return redirect(target, "resolution-payment-open")
+        await _change_status(db, project, admin, "canceled", "")
+        item.status, item.review_note = "canceled", note
+    elif item.status == "pending" and not item.stage_id and action == "close" and note:
+        item.status, item.review_note = "closed", note
+    else:
+        return redirect(target, "resolution-invalid")
+    _audit(db, admin, "project.resolution_review", "project", project.id,
+           {"request": item.id, "status": item.status, "amount_toman": item.refund_toman})
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        return redirect(target, "resolution-invalid")
+    return redirect(target, "resolution-saved")
 
 
 @router.post("/projects/{project_id}/payment-stages")
 async def publish_payment_stage(project_id: str, request: Request, db: AsyncSession = Depends(get_session),
                                 number: int = Form(0), stage_count: int = Form(0), title: str = Form(""),
                                 amount_toman: int = Form(0), delivery_id: str = Form(""),
+                                parts_cost: int = Form(0), docs_cost: int = Form(0), video_cost: int = Form(0),
                                 video: UploadFile | None = File(None)):
     guard = await _guard(request, db, "projects.manage", post=True)
     if not isinstance(guard, tuple):
@@ -374,9 +451,12 @@ async def publish_payment_stage(project_id: str, request: Request, db: AsyncSess
     target = f"/admin/projects/{project_id}"
     project = await db.get(Project, project_id, with_for_update=True)
     chat = await db.get(Conversation, project.conversation_id) if project else None
+    costs = {"parts": parts_cost, "docs": docs_cost, "video": video_cost}
+    base_cost = amount_toman - sum(costs.values())
     if (not project or project.archived_at or project.status != "in_progress" or not chat
             or chat.customer_id != project.customer_id or chat.admin_id is not None or not configured_for(chat.platform)
             or not 1 <= number <= stage_count <= 10 or not 0 < amount_toman <= MAX_AMOUNT_TOMAN
+            or base_cost < 0 or min(costs.values()) < 0
             or not title.strip() or not video or not (video.filename or "").lower().endswith(".mp4")):
         return redirect(target, "stage-invalid")
     delivery = await db.get(ProjectDelivery, delivery_id)
@@ -385,12 +465,14 @@ async def publish_payment_stage(project_id: str, request: Request, db: AsyncSess
     stage = await db.scalar(select(PaymentStage).where(
         PaymentStage.project_id == project.id, PaymentStage.number == number,
     ))
+    breakdown = {key: value for key, value in {"project": base_cost, **costs}.items() if value}
     previous = await db.scalar(select(PaymentStage).where(
         PaymentStage.project_id == project.id, PaymentStage.number == number - 1,
     )) if number > 1 else None
     if (number > 1 and (not previous or previous.status != "paid" or previous.stage_count != stage_count)
             or stage and (stage.status != "changes_requested" or stage.stage_count != stage_count
-                          or stage.amount_toman != amount_toman or stage.title != title.strip()[:140])):
+                          or stage.amount_toman != amount_toman or stage.title != title.strip()[:140]
+                          or breakdown != (stage.amount_breakdown or {"project": stage.amount_toman}))):
         return redirect(target, "stage-invalid")
     files = list(await db.scalars(select(ProjectDeliveryFile).where(
         ProjectDeliveryFile.delivery_id == delivery_id,
@@ -409,7 +491,8 @@ async def publish_payment_stage(project_id: str, request: Request, db: AsyncSess
     old = (stage.preview_key, stage.archive_key) if stage else ()
     if not stage:
         stage = PaymentStage(id=stage_id, project_id=project.id, number=number, stage_count=stage_count,
-                             title=title.strip()[:140], amount_toman=amount_toman, website_checkout=True)
+                             title=title.strip()[:140], amount_toman=amount_toman,
+                             amount_breakdown=breakdown, website_checkout=True)
         db.add(stage)
     stage.delivery_id = delivery_id
     stage.version, stage.status = version, "preview_pending"

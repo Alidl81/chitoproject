@@ -10,6 +10,10 @@
   --wash: #f1ebfc;
   --success: #146141;
 }
+.refund-terms { margin-block: 1rem; padding: .8rem 1rem; background: var(--wash); border-radius: .75rem; }
+.refund-terms summary { cursor: pointer; font-weight: 750; }
+.terms-accept { display: flex; align-items: center; gap: .55rem; margin-block-end: .7rem; }
+.terms-accept input { inline-size: 1.15rem; block-size: 1.15rem; }
 @media (prefers-color-scheme: dark) {
   :root {
     --bg: #141426;

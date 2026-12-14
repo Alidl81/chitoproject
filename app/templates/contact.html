@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="راه‌های تماس و پشتیبانی چیتوپروژه.">
+  <title>تماس با ما · چیتوپروژه</title>
+  <link rel="icon" href="/assets/badge.webp" type="image/webp">
+  <link rel="stylesheet" href="/assets/site.css">
+  <link rel="stylesheet" href="/static/customer.css">
+  <script src="/assets/site.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">رفتن به محتوا</a>
+  <header class="shell site-header">
+    <a class="wordmark" href="/" aria-label="صفحهٔ اصلی چیتوپروژه"><img class="customer-mark" src="/assets/badge.webp" width="48" height="48" alt=""><span dir="ltr">ChitoProject</span></a>
+    <nav aria-label="منوی صفحات عمومی"><a href="/about">دربارهٔ ما</a><a href="/policies">شرایط سفارش</a></nav>
+    <a class="header-action" href="/account">پنل مشتری</a>
+  </header>
+  <main class="shell customer-main" id="main">
+    <h1>تماس با چیتوپروژه</h1>
+    <p class="customer-lead">برای ثبت درخواست، پیگیری سفارش یا هماهنگی ارسال قطعات از راه‌های زیر با ما در ارتباط باش.</p>
+    <div class="customer-grid">
+      <section class="customer-panel customer-section" aria-labelledby="direct-title">
+        <h2 id="direct-title">راه‌های ارتباطی</h2>
+        {% if business_address or business_phone or business_postal_code %}
+        <address class="customer-address">
+          <strong>چیتوپروژه · کمک به ساخت پروژه‌های دانشجویی</strong>
+          {% if business_address %}<span>{{ business_address }}</span>{% endif %}
+          {% if business_postal_code %}<span>کدپستی <bdi>{{ business_postal_code }}</bdi></span>{% endif %}
+          {% if business_phone %}<a href="tel:{{ business_phone }}"><bdi>{{ business_phone }}</bdi></a>{% endif %}
+        </address>
+        {% endif %}
+        <div class="customer-actions">
+          <a class="customer-primary" href="https://t.me/ChitoProject_bot">پشتیبانی تلگرام</a>
+          <a class="customer-quiet" href="https://ble.ir/chitoprojectbot">پشتیبانی بله</a>
+        </div>
+      </section>
+      <section class="customer-panel customer-section" aria-labelledby="order-title">
+        <h2 id="order-title">پیگیری سفارش</h2>
+        <p>برای مشاهدهٔ وضعیت، ویرایش‌های مجاز و فایل‌های سفارش از پنل مشتری استفاده کن. لینک ورود را از ربات بگیر.</p>
+        <div class="customer-actions">
+          <a class="customer-primary" href="/account">رفتن به پنل مشتری</a>
+          <a class="customer-quiet" href="/policies#terms">شرایط سفارش</a>
+        </div>
+      </section>
+    </div>
+  </main>
+  <footer class="site-footer"><div class="shell footer-inner"><a href="/">چیتوپروژه</a><div><a href="/about">دربارهٔ ما</a><a href="/policies#privacy">حریم خصوصی</a></div></div></footer>
+</body>
+</html>

@@ -10,7 +10,15 @@ from uuid import uuid4
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.bot.customer_help import DESCRIPTION_PROMPT, EXTRAS, FAQ, PAYMENT_GUIDE
+from app.bot.customer_help import (
+    DESCRIPTION_PROMPT,
+    EXTRAS,
+    FAQ,
+    PARTS_SOURCES,
+    PAYMENT_GUIDE,
+    PROJECT_TYPES,
+    suggests_hardware,
+)
 from app.bot.files import MAX_DOCUMENT_CAPTION, StoredUpload, UploadRejected, register_download
 from app.bot.operations import (
     TERMINAL,
@@ -33,8 +41,9 @@ from app.bot.payment import (
 from app.bot.review import dismiss_previews, record_decision, support_context
 from app.bot.transport import BotAdapter, ProviderError
 from app.chart_png import chart_png
-from app.checkout import order_link
+from app.checkout import order_link, website_enabled
 from app.config import settings
+from app.customer_access import customer_login_link
 from app.models import (
     AdminUser,
     Attachment,
@@ -51,6 +60,7 @@ from app.models import (
     ProjectDeliveryFile,
     ProjectEvent,
 )
+from app.order_resolution import fully_refunded
 from app.permissions import Role, has_permission
 from app.security import digest_token, now_utc
 from app.stats import bot_stats
@@ -409,6 +419,9 @@ def _callback_description(data: str) -> str:
     descriptions = {
         "c:new": "ثبت پروژه",
         "c:track:computer": "انتخاب رشتهٔ کامپیوتر",
+        "c:track:hardware": "انتخاب پروژهٔ سخت‌افزاری",
+        "c:parts:customer": "تأمین قطعات توسط مشتری",
+        "c:parts:team": "درخواست تأمین قطعات توسط تیم",
         "c:projects": "پیگیری درخواست‌ها",
         "c:help": "پشتیبانی",
         "c:clear": "پاک‌سازی صفحهٔ گفتگو",
@@ -487,14 +500,13 @@ async def _project_list(db: AsyncSession, conversation: Conversation, update: di
     elif not all_projects:
         query = query.where(Project.assigned_admin_id == staff.id)
     rows = list((await db.scalars(query.order_by(Project.updated_at.desc()).limit(12))).all())
-    if not rows:
-        text = "درخواستی برای پیگیری پیدا نشد." if staff is None else "پروژه‌ای برای نمایش در دسترس نیست."
-        await _queue_ui(db, conversation, text, [[_button("بازگشت به منو", "c:home" if staff is None else "a:home")]], update)
-        return
     keyboard = [[_button((p.title[:38] + remaining_label(p)) if staff else f"{p.public_id} · {p.title[:22]}",
                          f"{'a' if staff else 'c'}:project:{p.public_id}")] for p in rows]
+    if not staff and settings.checkout_base_url and website_enabled():
+        keyboard.append([_button("ورود به پنل مشتری در سایت", "c:web")])
     keyboard.append([_button("بازگشت به منو", "a:home" if staff else "c:home")])
-    text = "یکی از درخواست‌ها را انتخاب کن:" if staff is None else "پروژه‌ای را برای مشاهدهٔ وضعیت انتخاب کنید:"
+    text = ("یکی از درخواست‌ها را برای مشاهدهٔ وضعیت انتخاب کن." if rows
+            else "درخواستی برای پیگیری پیدا نشد.")
     await _queue_ui(db, conversation, text, keyboard, update)
 
 
@@ -527,6 +539,8 @@ async def _project_view(db: AsyncSession, conversation: Conversation, update: di
     )
     keyboard = [[_button("بازگشت به فهرست", "a:projects" if staff else "c:projects")],
                 [_button("منوی اصلی", "a:home" if staff else "c:home")]]
+    if not staff:
+        text += f"\n\nشرح ثبت‌شده: {project.description[:700]}"
     if staff and not project.archived_at:
         if project.assigned_admin_id == staff.id and remaining_label(project):
             text += f"\nمهلت انجام{remaining_label(project)}"
@@ -746,6 +760,10 @@ async def _handle_document(db: AsyncSession, adapter: BotAdapter, conversation: 
                            identity: PlatformIdentity) -> None:
     draft = dict(conversation.draft_data or {})
     files = list(draft.get("files") or [])
+    attaching_sample = conversation.state == "extra_attachment"
+    attaching = attaching_sample or conversation.state == "attachment"
+    next_action = "c:extra:files_done" if attaching_sample else "c:skip_file"
+    continue_buttons = [[_button("ادامه", next_action), _button("لغو درخواست", "c:cancel")]]
     item = _file_from_message(message)
     if not item:
         return
@@ -757,7 +775,7 @@ async def _handle_document(db: AsyncSession, adapter: BotAdapter, conversation: 
         if conversation.state != "support":
             await _queue_delete(db, conversation, inbound, update)
         await _queue_ui(db, conversation, f"سقف ذخیرهٔ پیوست‌های این گفتگو ({settings.max_archive_mb} مگابایت) پر شده؛ متن و مشخصات پیام در آرشیو ثبت شد.",
-                        _support_keyboard() if conversation.state == "support" else [[_button("منوی اصلی", "c:home")]], update)
+                        _support_keyboard() if conversation.state == "support" else continue_buttons, update)
         return
     used = sum(int(x.get("size_bytes", 0)) for x in files)
     try:
@@ -770,7 +788,7 @@ async def _handle_document(db: AsyncSession, adapter: BotAdapter, conversation: 
             await _queue_delete(db, conversation, inbound, update)
         await _queue_ui(db, conversation, str(exc)[:250],
                         _support_keyboard() if conversation.state == "support" else
-                        [[_button("ادامه بدون فایل", "c:skip_file")]], update)
+                        continue_buttons, update)
         return
     except Exception as exc:
         logger.warning("attachment download failed platform=%s error=%s", adapter.platform, type(exc).__name__)
@@ -778,7 +796,7 @@ async def _handle_document(db: AsyncSession, adapter: BotAdapter, conversation: 
             await _queue_delete(db, conversation, inbound, update)
         await _queue_ui(db, conversation, "دریافت فایل انجام نشد. دوباره تلاش کن یا بدون فایل ادامه بده.",
                         _support_keyboard() if conversation.state == "support" else
-                        [[_button("ادامه بدون فایل", "c:skip_file")]], update)
+                        continue_buttons, update)
         return
     caption = inbound.content.strip()
     inbound.content = (caption + "\n" if caption else "") + f"[پیوست: {stored.original_name}]"
@@ -787,21 +805,21 @@ async def _handle_document(db: AsyncSession, adapter: BotAdapter, conversation: 
                             mime_type=stored.mime_type, sha256=stored.sha256, size_bytes=stored.size_bytes))
     if conversation.state != "support":
         await _queue_delete(db, conversation, inbound, update)
-    if conversation.state == "attachment" and len(files) < MAX_FILES_PER_PROJECT and used + stored.size_bytes <= MAX_TOTAL_UPLOAD_BYTES:
+    if attaching and len(files) < MAX_FILES_PER_PROJECT and used + stored.size_bytes <= MAX_TOTAL_UPLOAD_BYTES:
         files.append({"stored_key": stored.stored_key, "original_name": stored.original_name,
-                      "mime_type": stored.mime_type, "sha256": stored.sha256, "size_bytes": stored.size_bytes})
+                      "mime_type": stored.mime_type, "sha256": stored.sha256, "size_bytes": stored.size_bytes,
+                      "purpose": "docs_slides_sample" if attaching_sample else None})
         draft["files"] = files
         conversation.draft_data = draft
         await _queue_ui(db, conversation, f"فایل {len(files)} از {MAX_FILES_PER_PROJECT} به درخواست پیوست شد.\nمی‌توانی فایل دیگری بفرستی یا به مرحلهٔ بعد بروی.",
-                        [[_button("افزودن فایل دیگر", "c:stay_file"), _button("ادامه", "c:skip_file")],
-                         [_button("لغو درخواست", "c:cancel", style="danger")]], update)
+                        continue_buttons, update)
     elif conversation.state == "support" and "message" in update:
         await _notify_support_team(db, conversation, inbound)
         await _queue_ui(db, conversation, f"پیوست «{stored.original_name}» ثبت شد؛ توضیحت را هم همین‌جا بفرست.",
                         _support_keyboard(), update)
-    elif conversation.state == "attachment":
+    elif attaching:
         await _queue_ui(db, conversation, "فایل در آرشیو گفتگو ذخیره شد، اما به‌دلیل محدودیت تعداد یا حجم به درخواست پیوست نشد.",
-                        [[_button("ادامه بدون فایل", "c:skip_file")], [_button("لغو درخواست", "c:cancel", style="danger")]], update)
+                        continue_buttons, update)
     else:
         await _queue_ui(db, conversation, f"پیوست «{stored.original_name}» در آرشیو گفتگوی شما ثبت شد. برای پیوست‌کردن آن به پروژه، ثبت درخواست جدید را آغاز کن.",
                         [[_button("منوی اصلی", "c:home")]], update)
@@ -1080,10 +1098,20 @@ async def _stage_action(db: AsyncSession, chat: Conversation, action: str, stage
     payload = stage_payload(stage)
     back = [_button("بازگشت", "c:projects")]
     if stage.website_checkout and stage.status in {"awaiting_payment", "paid"}:
+        if stage.status == "paid" and await fully_refunded(db, stage.id):
+            await _queue_ui(db, chat, "بازپرداخت کامل این مرحله ثبت شد. شمارهٔ پیگیری در پنل مشتری در دسترسه.", [back], update)
+            return
+        if action == "pk" and stage.status == "paid" and stage.verified_at and stage.gateway_reference:
+            await stage_job(db, chat, stage, "stage_zip")
+            await _queue_ui(db, chat, "فایل این مرحله در صف ارسال قرار گرفت.", [back], update)
+            return
         label = "صفحهٔ دریافت فایل" if stage.status == "paid" else "صفحهٔ سفارش"
-        text = ("پرداخت تأیید شد. فایل و رمز در صفحهٔ سفارش آماده است." if stage.status == "paid"
+        text = ("پرداخت تأیید شد. فایل این مرحله رو اینجا یا از صفحهٔ سفارش بگیر." if stage.status == "paid"
                 else "پیش‌نمایش تأیید شد. پرداخت و دریافت فایل در صفحهٔ سفارش انجام می‌شه.")
-        await _queue_ui(db, chat, text, [[_button(label, url=order_link(stage))], back], update)
+        keyboard = [[_button(label, url=order_link(stage))]]
+        if stage.status == "paid" and stage.verified_at and stage.gateway_reference:
+            keyboard.append([_button("ارسال فایل در این گفتگو", f"c:pk:{payload}")])
+        await _queue_ui(db, chat, text, [*keyboard, back], update)
         return
     if action == "ps":
         if stage.status == "paid":
@@ -1239,19 +1267,37 @@ async def handle_update(db: AsyncSession, platform: str, update: dict[str, Any],
         if data == "c:new" and not staff and conversation.state == "home":
             conversation.state = "discipline"
             conversation.draft_data = {"files": []}
-            await _queue_ui(db, conversation, "رشته‌ات رو انتخاب کن",
-                            [[_button("کامپیوتر", "c:track:computer", style="primary")]], update)
+            await _queue_ui(db, conversation, "پروژه‌ات نرم‌افزاریه یا سخت‌افزاری؟",
+                            [[_button(label, f"c:track:{key}")] for key, label in PROJECT_TYPES.items()], update)
             return
-        if data == "c:track:computer" and not staff and conversation.state == "discipline":
+        if data.startswith("c:track:") and not staff and conversation.state in {"discipline", "hardware_suggestion"}:
+            subject = data.removeprefix("c:track:")
+            if subject not in PROJECT_TYPES:
+                return
             draft = dict(conversation.draft_data or {})
-            draft["subject_area"] = "computer"
+            draft["subject_area"] = subject
             conversation.draft_data = draft
+            if conversation.state == "hardware_suggestion":
+                await _intake_after_description(db, conversation, update)
+                return
             conversation.state = "title"
             await _queue_ui(db, conversation, "عنوان پروژه‌ات رو بنویس.",
                             [[_button("لغو درخواست", "c:cancel", style="danger")]], update)
             return
+        if data.startswith("c:parts:") and not staff and conversation.state == "parts_source":
+            source = data.removeprefix("c:parts:")
+            if source not in PARTS_SOURCES:
+                return
+            conversation.draft_data = {**conversation.draft_data, "parts_source": source}
+            await _intake_after_description(db, conversation, update)
+            return
         if data == "c:projects" and not staff:
             await _project_list(db, conversation, update, identity.customer_id)
+            return
+        if data == "c:web" and not staff and settings.checkout_base_url and website_enabled() and identity.customer_id:
+            login = await customer_login_link(db, identity.customer_id)
+            await _queue_ui(db, conversation, "این لینک ورود شخصیه، یک بار کار می‌کنه و تا ۱۰ دقیقه اعتبار داره.",
+                            [[_button("ورود به پنل سایت", url=login)], [_button("بازگشت", "c:projects")]], update)
             return
         if not staff and conversation.state == "home" and data == "c:faq":
             await _queue_ui(db, conversation, "شاید سؤال شما هم باشه", [
@@ -1283,10 +1329,23 @@ async def handle_update(db: AsyncSession, platform: str, update: dict[str, Any],
                 return
             if choice in {"none", "done"}:
                 draft["extras"] = [] if choice == "none" else [key for key in EXTRAS if key in choices]
+                request_samples = {"docs", "slides"}.intersection(draft["extras"])
+                if not request_samples:
+                    draft["files"] = [file for file in draft.get("files", []) if file.get("purpose") != "docs_slides_sample"]
                 conversation.draft_data = draft
+                if request_samples:
+                    conversation.state = "extra_attachment"
+                    await _queue_ui(db, conversation,
+                                    "اگه فایل نمونه، قالب یا دستورالعمل مستندات یا پاورپوینت داری، همین‌جا بفرست. می‌تونی بدون فایل هم ادامه بدی.",
+                                    [[_button("ادامه", "c:extra:files_done"), _button("لغو درخواست", "c:cancel")]], update)
+                    return
                 conversation.state = "review"
                 await _show_review(db, conversation, update)
                 return
+        if not staff and conversation.state == "extra_attachment" and data == "c:extra:files_done":
+            conversation.state = "review"
+            await _show_review(db, conversation, update)
+            return
         if data == "c:help" and not staff and conversation.state == "home":
             conversation.state = "support"
             conversation.draft_data = {"support_session_id": uuid4().hex}
@@ -1352,7 +1411,11 @@ async def handle_update(db: AsyncSession, platform: str, update: dict[str, Any],
             await _show_review(db, conversation, update)
             return
         if data == "c:confirm" and not staff and conversation.state == "review":
-            if "extras" not in (conversation.draft_data or {}):
+            draft = conversation.draft_data or {}
+            if draft.get("subject_area") == "hardware" and not draft.get("parts_source"):
+                await _intake_after_description(db, conversation, update)
+                return
+            if "extras" not in draft:
                 conversation.state = "extras"
                 await _show_extras(db, conversation, update)
                 return
@@ -1545,10 +1608,14 @@ async def handle_update(db: AsyncSession, platform: str, update: dict[str, Any],
         draft = dict(conversation.draft_data or {})
         draft["description"] = content
         conversation.draft_data = draft
-        conversation.state = "attachment"
         await _queue_delete(db, conversation, inbound, update)
-        await _queue_ui(db, conversation, "فایل مرتبطی داری؟ بفرست؛ یا «ادامه» رو بزن.",
-                        [[_button("ادامه بدون فایل", "c:skip_file")], [_button("لغو درخواست", "c:cancel", style="danger")]], update)
+        if draft.get("subject_area") != "hardware" and suggests_hardware(draft.get("title", ""), content):
+            conversation.state = "hardware_suggestion"
+            await _queue_ui(db, conversation, "از توضیحت به نظر می‌رسه پروژه قطعه یا بخش سخت‌افزاری داره. درسته؟",
+                            [[_button(label, f"c:track:{key}")] for key, label in PROJECT_TYPES.items()]
+                            + [[_button("لغو درخواست", "c:cancel")]], update)
+            return
+        await _intake_after_description(db, conversation, update)
         return
     if _file_from_message(message):
         await _handle_document(db, adapter, conversation, message, update, inbound, identity)
@@ -1583,11 +1650,27 @@ async def handle_update(db: AsyncSession, platform: str, update: dict[str, Any],
                     _home_keyboard(), update)
 
 
+async def _intake_after_description(db: AsyncSession, conversation: Conversation, update: dict[str, Any]) -> None:
+    draft = conversation.draft_data or {}
+    if draft.get("subject_area") == "hardware" and not draft.get("parts_source"):
+        conversation.state = "parts_source"
+        await _queue_ui(db, conversation,
+                        "قطعات پروژه رو چه کسی تهیه می‌کنه؟ اگر تیم خرید کنه، هزینهٔ قطعات جداگانه به برآورد اضافه می‌شه.",
+                        [[_button(label, f"c:parts:{key}")] for key, label in PARTS_SOURCES.items()]
+                        + [[_button("لغو درخواست", "c:cancel")]], update)
+        return
+    conversation.state = "attachment"
+    await _queue_ui(db, conversation, "فایل مرتبطی داری؟ بفرست؛ یا «ادامه» رو بزن.",
+                    [[_button("ادامه بدون فایل", "c:skip_file")], [_button("لغو درخواست", "c:cancel", style="danger")]], update)
+
+
 async def _show_extras(db: AsyncSession, conversation: Conversation, update: dict[str, Any]) -> None:
     choices = (conversation.draft_data or {}).get("extras", [])
     rows = [[_button(("✓ " if key in choices else "") + title, f"c:extra:{key}")] for key, title in EXTRAS.items()]
     rows.append([_button("ادامه", "c:extra:done", style="success"), _button("هیچ‌کدام", "c:extra:none")])
-    await _queue_ui(db, conversation, "خدمت اضافه می‌خوای؟ هزینهٔ گزینه‌های انتخابی جدا اعلام می‌شه.", rows, update)
+    await _queue_ui(db, conversation,
+                    "کدوم خروجی‌های تکمیلی رو می‌خوای؟ مستندات و پاورپوینت در برآورد یک ردیف جدا دارن. "
+                    "ویدئوی توضیح قطعات و کد هم جدا قیمت‌گذاری می‌شه. مبلغ هر مورد را پیش از پرداخت می‌بینی.", rows, update)
 
 
 async def _review_or_extras(db: AsyncSession, conversation: Conversation, update: dict[str, Any]) -> None:
@@ -1614,9 +1697,12 @@ async def _show_review(db: AsyncSession, conversation: Conversation, update: dic
     budget = draft.get("budget_toman")
     budget_text = f"{budget:,} تومان" if budget is not None else "اعلام نشده"
     extras_text = "، ".join(EXTRAS[key] for key in draft.get("extras", []) if key in EXTRAS) or "هیچ‌کدام"
+    subject = PROJECT_TYPES.get(draft.get("subject_area"), "اعلام نشده")
+    parts = PARTS_SOURCES.get(draft.get("parts_source"))
+    type_text = f"{subject}\nتأمین قطعات: {parts}" if parts else subject
     text = (
         "پیش‌نمایش درخواست\n\n"
-        f"رشته: {'کامپیوتر' if draft.get('subject_area') == 'computer' else 'اعلام‌نشده'}\n"
+        f"نوع پروژه: {type_text}\n"
         f"عنوان: {draft.get('title', '—')}\n\n"
         f"توضیح: {draft.get('description', '—')[:1800]}\n\n"
         f"فایل‌ها: {len(draft.get('files') or [])}\n"
@@ -1636,6 +1722,7 @@ async def _create_project(db: AsyncSession, conversation: Conversation, customer
         public_id=f"CP-{uuid4().hex[:12].upper()}", customer_id=customer_id,
         conversation_id=conversation.id, title=str(draft["title"])[:180],
         subject_area=str(draft.get("subject_area", "computer"))[:40],
+        parts_source=draft.get("parts_source") if draft.get("subject_area") == "hardware" else None,
         description=str(draft["description"])[:MAX_TEXT_CHARS],
         deadline_note=str(draft.get("deadline_note", ""))[:120],
         budget_toman=draft.get("budget_toman"), status="submitted",
@@ -1646,7 +1733,8 @@ async def _create_project(db: AsyncSession, conversation: Conversation, customer
     await db.flush()
     for item in draft.get("files") or []:
         db.add(Attachment(project_id=project.id, stored_key=item["stored_key"], original_name=item["original_name"],
-                          mime_type=item["mime_type"], sha256=item["sha256"], size_bytes=int(item["size_bytes"])))
+                          mime_type=item["mime_type"], sha256=item["sha256"], size_bytes=int(item["size_bytes"]),
+                          purpose=item.get("purpose")))
     db.add(ProjectEvent(project_id=project.id, actor_type="customer", actor_id=customer_id,
                         event_type="submitted", note="درخواست از طریق گفتگوی خصوصی ثبت شد.", private=False))
     notified: set[tuple[int, str]] = set()

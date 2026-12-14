@@ -116,6 +116,7 @@ async def test_project_intake_is_private_and_archived(db_context) -> None:
     await session.commit()
     await handle_update(session, "telegram", _callback_update(91, user_id, "c:extra:docs"), adapter)
     await handle_update(session, "telegram", _callback_update(92, user_id, "c:extra:done"), adapter)
+    await handle_update(session, "telegram", _callback_update(93, user_id, "c:extra:files_done"), adapter)
     await handle_update(session, "telegram", _callback_update(10, user_id, "c:confirm"), adapter)
     await session.commit()
 
@@ -128,6 +129,46 @@ async def test_project_intake_is_private_and_archived(db_context) -> None:
     assert len(transcript) >= 8
     assert any("توضیح" in item.content for item in transcript)
     assert await session.scalar(select(Customer.id)) is not None
+
+
+@pytest.mark.asyncio
+async def test_hardware_intake_confirms_suggestion_and_preserves_sample_file(db_context) -> None:
+    session, _ = db_context
+    user_id = 4321
+
+    class SampleAdapter(FakeAdapter):
+        async def download_to(self, file_id, directory, byte_limit):
+            target = directory / "sample-download"
+            data = b"%PDF-1.7\nsample document"
+            target.write_bytes(data)
+            return target, "sample.pdf", "application/pdf", len(data)
+
+    adapter = SampleAdapter()
+    updates = [
+        _message_update(1, user_id, "/start"),
+        _callback_update(2, user_id, "c:new"),
+        _callback_update(3, user_id, "c:track:computer"),
+        _message_update(4, user_id, "ثبت داده با برد ESP32"),
+        _message_update(5, user_id, "یک مدار و یک داشبورد برای نمایش دادهٔ سنسور لازم است."),
+    ]
+    for update in updates:
+        await handle_update(session, "telegram", update, adapter)
+    conversation = await session.scalar(select(Conversation))
+    assert conversation.state == "hardware_suggestion"
+    for number, action in enumerate(("c:track:hardware", "c:parts:team", "c:skip_file", "c:skip_deadline",
+                                     "c:skip_budget", "c:extra:docs", "c:extra:video", "c:extra:done"), 6):
+        await handle_update(session, "telegram", _callback_update(number, user_id, action), adapter)
+    assert conversation.state == "extra_attachment"
+    sample = _message_update(14, user_id, "")
+    sample["message"]["document"] = {"file_id": "sample", "file_name": "sample.pdf",
+                                       "mime_type": "application/pdf", "file_size": 24}
+    await handle_update(session, "telegram", sample, adapter)
+    await handle_update(session, "telegram", _callback_update(15, user_id, "c:extra:files_done"), adapter)
+    await handle_update(session, "telegram", _callback_update(16, user_id, "c:confirm"), adapter)
+    project = await session.scalar(select(Project))
+    assert (project.subject_area, project.parts_source, project.requested_extras) == ("hardware", "team", ["docs", "video"])
+    sample_file = await session.scalar(select(Attachment).where(Attachment.project_id == project.id))
+    assert sample_file.purpose == "docs_slides_sample"
 
 
 @pytest.mark.asyncio
@@ -188,8 +229,8 @@ async def test_start_menu_and_registration_use_compact_inline_edit_flow(db_conte
     await session.commit()
     selection = await session.scalar(select(OutboxMessage).order_by(OutboxMessage.id.desc()))
     assert selection.operation == "edit"
-    assert selection.body == "رشته‌ات رو انتخاب کن"
-    assert selection.keyboard == [[{"text": "کامپیوتر", "callback_data": "c:track:computer", "style": "primary"}]]
+    assert selection.body == "پروژه‌ات نرم‌افزاریه یا سخت‌افزاری؟"
+    assert [row[0]["callback_data"] for row in selection.keyboard] == ["c:track:computer", "c:track:hardware"]
 
 
 @pytest.mark.asyncio

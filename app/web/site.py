@@ -5,14 +5,32 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import settings
 from app.database import get_session
 from app.site_content import FIELDS, read_site_content, save_site_content
 from app.web.admin import _guard, _page
-from app.web.common import redirect
+from app.web.common import redirect, render
 
 router = APIRouter()
 PATH = "/admin/site"
 PERMISSION = "site.manage"
+
+
+@router.get("/policies", include_in_schema=False)
+async def public_policies(request: Request):
+    return render(request, "policies.html", business_address=settings.business_address,
+                  business_postal_code=settings.business_postal_code, business_phone=settings.business_phone)
+
+
+@router.get("/about", include_in_schema=False)
+async def public_about(request: Request):
+    return render(request, "about.html")
+
+
+@router.get("/contact", include_in_schema=False)
+async def public_contact(request: Request):
+    return render(request, "contact.html", business_address=settings.business_address,
+                  business_postal_code=settings.business_postal_code, business_phone=settings.business_phone)
 
 
 @router.get("/site-content.json", include_in_schema=False)

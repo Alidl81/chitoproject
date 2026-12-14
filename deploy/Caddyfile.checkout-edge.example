@@ -1,0 +1,8 @@
+chitoproject.ir {
+	reverse_proxy https://46.249.107.214:9443 {
+		header_up Host chitoproject.ir
+		transport http {
+			tls_server_name chitoproject.ir
+		}
+	}
+}

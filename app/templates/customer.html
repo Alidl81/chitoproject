@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <title>{{ project.title if project else 'پنل مشتری' }} · چیتوپروژه</title>
+  <link rel="icon" href="/assets/badge.webp" type="image/webp">
+  <script src="/assets/site.js"></script>
+  <link rel="stylesheet" href="/assets/site.css">
+  <link rel="stylesheet" href="/static/customer.css">
+  <script src="/static/customer.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">رفتن به محتوا</a>
+  <header class="shell site-header">
+    <a class="wordmark" href="/" aria-label="صفحهٔ اصلی چیتوپروژه">
+      <img class="customer-mark" src="/assets/badge.webp" width="48" height="48" alt="">
+      <span dir="ltr">ChitoProject</span>
+    </a>
+    {% if session %}
+    <form action="/account/logout" method="post">
+      <input type="hidden" name="csrf" value="{{ session.csrf_token }}">
+      <button class="customer-quiet" type="submit">خروج از حساب</button>
+    </form>
+    {% else %}<a class="customer-quiet" href="/#process">مراحل سفارش</a>{% endif %}
+  </header>
+  <main class="shell customer-main" id="main">
+  {% if not session %}
+    <section class="customer-login">
+      <div>
+        <h1>سفارش‌هات، یک‌جا</h1>
+        <p>در ربات، «پیگیری درخواست‌ها» و بعد «ورود به پنل مشتری در سایت» رو بزن. لینک ورود تا ۱۰ دقیقه اعتبار داره.</p>
+        {% if login_error %}<p role="alert" class="customer-message">این لینک دیگه معتبر نیست. از ربات یک لینک تازه بگیر.</p>{% endif %}
+        <form action="/account/access" method="post" id="customer-access" hidden>
+          <input type="hidden" name="token" id="customer-token">
+          <button class="customer-primary" type="submit">باز کردن پنل</button>
+        </form>
+        <div class="customer-actions">
+          <a class="customer-primary" href="https://t.me/ChitoProject_bot">باز کردن تلگرام</a>
+          <a class="customer-quiet" href="https://ble.ir/chitoprojectbot">باز کردن بله</a>
+        </div>
+      </div>
+      <img class="customer-art" src="/assets/mascot.webp" width="920" height="920" alt="" fetchpriority="high">
+    </section>
+  {% elif not project %}
+    <h1>سفارش‌های من</h1>
+    {% if customer.display_name %}<p class="customer-lead">{{ customer.display_name }}، برای دیدن جزئیات یک سفارش را باز کن.</p>{% endif %}
+    <section class="customer-panel" aria-label="سفارش‌های ثبت‌شده">
+      {% for item in projects %}
+      <a class="customer-row" href="/account/projects/{{ item.public_id }}">
+        <span><strong>{{ item.title }}</strong><bdi>{{ item.public_id }}</bdi></span>
+        <span class="customer-state">{{ statuses.get(item.status, item.status) }}</span>
+      </a>
+      {% else %}<p class="customer-empty">هنوز سفارشی در این صفحه نیست. <a href="/#order">ثبت درخواست از طریق ربات</a></p>{% endfor %}
+    </section>
+    {% if page > 1 or has_next %}
+    <nav class="customer-actions" aria-label="صفحه‌های سفارش">
+      {% if page > 1 %}<a class="customer-quiet" href="/account?page={{ page-1 }}">صفحهٔ قبل</a>{% endif %}
+      {% if has_next %}<a class="customer-quiet" href="/account?page={{ page+1 }}">صفحهٔ بعد</a>{% endif %}
+    </nav>
+    {% endif %}
+  {% else %}
+    <a class="customer-back" href="/account">← همهٔ سفارش‌ها</a>
+    <div class="customer-title">
+      <div><h1>{{ project.title }}</h1><bdi>{{ project.public_id }}</bdi></div>
+      <span class="customer-state">{{ statuses.get(project.status, project.status) }}</span>
+    </div>
+    {% set messages = {'saved': 'اطلاعات سفارش ذخیره شد.', 'locked': 'این مرحله امکان ویرایش مستقیم نداره. از پشتیبانی ربات کمک بگیر.', 'invalid': 'شرح پروژه باید ۱۰ تا ۵۰۰۰ نویسه و زمان تحویل حداکثر ۱۲۰ نویسه باشه.', 'file': 'نوع یا حجم فایل قابل پذیرش نبود، یا ظرفیت پیوست‌ها پر شده.', 'resolution-saved':'درخواست ثبت شد. نتیجه در همین سفارش نمایش داده می‌شه.', 'resolution-invalid':'در وضعیت فعلی ثبت این درخواست امکان‌پذیر نیست.'} %}
+    {% if result in messages %}<p class="customer-message" role="status">{{ messages[result] }}</p>{% endif %}
+    <div class="customer-grid">
+      <section class="customer-panel customer-section" aria-labelledby="details-title">
+        <h2 id="details-title">اطلاعات سفارش</h2>
+        {% if editable %}
+        <form class="customer-form" action="/account/projects/{{ project.public_id }}" method="post" enctype="multipart/form-data">
+          <input type="hidden" name="csrf" value="{{ session.csrf_token }}">
+          <label for="description">شرح پروژه</label>
+          <textarea id="description" name="description" rows="6" minlength="10" maxlength="5000" required>{{ project.description }}</textarea>
+          <label for="deadline">زمان پیشنهادی تحویل</label>
+          <input id="deadline" name="deadline" maxlength="120" value="{{ project.deadline_note }}">
+          <label for="document">افزودن فایل <small>اختیاری</small></label>
+          <div class="customer-upload">
+            <input type="file" id="document" name="document">
+            <span class="customer-file-button" aria-hidden="true" hidden>انتخاب فایل</span>
+            <span class="customer-file-name" id="document-name" aria-live="polite" hidden>فایلی انتخاب نشده</span>
+          </div>
+          <button class="customer-primary" type="submit">ذخیرهٔ تغییرات</button>
+        </form>
+        {% else %}
+        <p class="customer-description">{{ project.description }}</p>
+        {% if project.deadline_note %}<p>زمان پیشنهادی تحویل · {{ project.deadline_note }}</p>{% endif %}
+        {% endif %}
+        {% if attachments %}
+          <h3>فایل‌های ارسالی</h3>
+          {% for file in attachments %}<a class="customer-file" href="/account/projects/{{ project.public_id }}/files/{{ file.id }}">{{ file.original_name }}</a>{% endfor %}
+        {% endif %}
+      </section>
+      <section class="customer-panel customer-section" aria-labelledby="delivery-title">
+        <h2 id="delivery-title">پرداخت و تحویل</h2>
+        {% for stage in stages %}
+        <div class="customer-stage">
+          <h3>{{ stage.title }}</h3>
+          <p>مرحلهٔ {{ stage.number }} از {{ stage.stage_count }} · {{ '{:,}'.format(stage.amount_toman) }} تومان</p>
+          {% if stage.website_checkout and stage.status in ['awaiting_payment', 'paid'] %}
+            <a class="customer-primary" href="{{ order_link(stage) }}">{{ 'دریافت فایل و رمز' if stage.status == 'paid' else 'مشاهدهٔ مبلغ و پرداخت' }}</a>
+          {% elif stage.status == 'preview_pending' %}
+            <p>پیش‌نمایش این مرحله برای بررسی در ربات قرار می‌گیره.</p>
+          {% elif stage.status == 'changes_requested' %}
+            <p>تیم درخواست اصلاح این مرحله را بررسی می‌کند.</p>
+          {% else %}<p>پیگیری این مرحله از طریق ربات انجام می‌شه.</p>{% endif %}
+        </div>
+        {% endfor %}
+        {% for file in delivery %}<a class="customer-file" href="/account/projects/{{ project.public_id }}/files/{{ file.id }}">{{ file.original_name }}</a>{% endfor %}
+        {% if not stages and not delivery %}<p>وقتی پیش‌نمایش یا فایل تحویل آماده بشه، اینجا می‌بینی.</p>{% endif %}
+      </section>
+    </div>
+    {% if cancelable or refundable or resolutions %}
+    <section class="customer-panel customer-section" id="resolution" aria-labelledby="resolution-title">
+      <h2 id="resolution-title">لغو سفارش و بازپرداخت</h2>
+      {% for item in resolutions %}
+      <div class="customer-stage">
+        <strong>{{ 'درخواست بازپرداخت' if item.stage_id else 'درخواست لغو' }}</strong> · {{ resolution_statuses[item.status] }}
+        {% if item.refund_toman is not none %}<p>مبلغ تأییدشده · {{ '{:,}'.format(item.refund_toman) }} تومان</p>{% endif %}
+        {% if item.refund_reference %}<p>شمارهٔ پیگیری بازپرداخت · <bdi>{{ item.refund_reference }}</bdi></p>{% endif %}
+        {% if item.status == 'closed' and item.review_note %}<p>{{ item.review_note }}</p>{% endif %}
+      </div>
+      {% endfor %}
+      {% if cancelable or refundable %}
+      {% include "order_refund_terms.html" %}
+      <form class="customer-form" method="post" action="/account/projects/{{ project.public_id }}/resolution">
+        <input type="hidden" name="csrf" value="{{ session.csrf_token }}">
+        <label for="stage-id">نوع درخواست</label>
+        <select name="stage_id" id="stage-id">
+          {% if cancelable %}<option value="">لغو سفارش</option>{% endif %}
+          {% for stage in refundable %}<option value="{{ stage.id }}">بازپرداخت مرحلهٔ {{ stage.number }} · {{ stage.title }}</option>{% endfor %}
+        </select>
+        <label for="resolution-reason">توضیح <small>اختیاری</small></label>
+        <textarea id="resolution-reason" name="reason" rows="2" maxlength="1000"></textarea>
+        <button class="customer-quiet" type="submit">ثبت درخواست</button>
+      </form>
+      {% endif %}
+    </section>
+    {% endif %}
+    {% if events %}
+    {% set event_labels = {'submitted':'ثبت درخواست', 'status':'وضعیت به‌روز شد', 'reply':'پاسخ تیم', 'delivery_approved':'تحویل تأیید شد', 'customer_updated':'ویرایش سفارش'} %}
+    <section class="customer-panel customer-section" aria-labelledby="activity-title">
+      <h2 id="activity-title">آخرین رویدادها</h2>
+      <ol class="customer-timeline">
+        {% for event in events %}
+        <li><div><strong>{{ event_labels[event.event_type] }}</strong><time datetime="{{ event.created_at.isoformat() }}">{{ format_local(event.created_at) }}</time></div>
+          {% if event.note and event.event_type in ['status', 'reply'] %}<p>{{ event.note }}</p>{% endif %}</li>
+        {% endfor %}
+      </ol>
+    </section>
+    {% endif %}
+  {% endif %}
+  </main>
+  <footer class="site-footer"><div class="shell footer-inner">
+    <a href="/">چیتوپروژه</a>
+    <div><a href="/policies#support">پشتیبانی</a><a href="/policies#privacy">حریم خصوصی</a></div>
+  </div></footer>
+</body>
+</html>

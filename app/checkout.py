@@ -18,6 +18,12 @@ _AUTHORITY = re.compile(r"A[A-Za-z0-9]{35}")
 _STAGE_ID = re.compile(r"[a-f0-9-]{36}")
 ACCESS_LIFETIME = timedelta(days=14)
 MAX_AMOUNT_TOMAN = 100_000_000
+PRICE_LABELS = {
+    "project": "اجرای پروژه",
+    "parts": "قطعات",
+    "docs": "مستندات و پاورپوینت",
+    "video": "ویدئوی توضیح پروژه",
+}
 
 
 class GatewayError(Exception):

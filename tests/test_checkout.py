@@ -1,4 +1,5 @@
 from datetime import timedelta
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 import httpx
@@ -9,18 +10,26 @@ from sqlalchemy import select
 from app import checkout
 from app.bot.flow import _stage_action
 from app.bot.payment import archive_password, stage_job, stage_payload
+from app.bot.transport import ProviderError
+from app.bot.worker import _send_stage_job
 from app.config import settings
 from app.database import get_session
 from app.main import app
 from app.models import (
+    AdminSession,
+    AdminUser,
     Conversation,
     Customer,
+    OrderResolution,
     OutboxMessage,
     PaymentStage,
     Project,
     ProjectDelivery,
     now_utc,
 )
+from app.order_resolution import TERMS_VERSION
+from app.security import digest_token
+from app.web.common import COOKIE_NAME
 
 
 @pytest.mark.asyncio
@@ -104,8 +113,9 @@ async def test_website_checkout_unlocks_only_bound_paid_order(db_context, monkey
             assert not gateway_calls
 
             monkeypatch.setattr(settings, "zarinpal_merchant_id", SecretStr("0" * 36))
+            assert (await client.post(order + "/pay", headers=headers)).headers["location"].endswith("=terms")
             for _ in range(2):
-                result = await client.post(order + "/pay", headers=headers)
+                result = await client.post(order + "/pay", data={"terms": TERMS_VERSION}, headers=headers)
                 assert result.headers["location"] == checkout.pay_url(authority)
             assert len(gateway_calls) == 1
             request = gateway_calls[0][1]
@@ -143,6 +153,50 @@ async def test_website_checkout_unlocks_only_bound_paid_order(db_context, monkey
     await db.refresh(stage)
     assert project.status == "completed"
     assert stage.status == "paid"
-    assert not (await db.scalars(select(OutboxMessage).where(
+    delivery_jobs = list(await db.scalars(select(OutboxMessage).where(
         OutboxMessage.operation.in_({"stage_card", "stage_zip", "stage_secret"}),
-    ))).all()
+    )))
+    assert [(job.operation, job.body, job.chat_id) for job in delivery_jobs] == [("stage_zip", payload, "42")]
+    sent = []
+
+    async def record(*args):
+        sent.append(args)
+
+    adapter = SimpleNamespace(send_document=record, send_message=record)
+    archive_job = delivery_jobs[0]
+    await _send_stage_job(db, adapter, archive_job, chat)
+    password_job = await db.scalar(select(OutboxMessage).where(OutboxMessage.operation == "stage_secret"))
+    with pytest.raises(ProviderError):
+        await _send_stage_job(db, adapter, password_job, chat)
+    archive_job.status = "sent"
+    await _send_stage_job(db, adapter, password_job, chat)
+    assert sent[0][1].read_bytes() == archive
+    assert archive_password(stage.id, stage.version) in sent[1][1]
+
+    admin = AdminUser(username="owner", password_hash="unused", role="owner")
+    db.add(admin)
+    await db.flush()
+    db.add(AdminSession(token_digest=digest_token("admin-test-cookie"), csrf_token="review-token",
+                        admin_id=admin.id, session_version=admin.session_version, expires_at=now_utc() + timedelta(hours=1)))
+    refund = OrderResolution(project_id=project.id, stage_id=stage.id)
+    db.add(refund)
+    await db.commit()
+    review_url = f"/admin/projects/{project.id}/resolutions/{refund.id}"
+    app.dependency_overrides[get_session] = override_session
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url=origin, cookies={COOKIE_NAME: "admin-test-cookie"}) as staff:
+            data = {"action": "approve", "decision": "full", "csrf_token": "review-token"}
+            approved = await staff.post(review_url, data=data)
+            assert approved.headers["location"].endswith("resolution-saved")
+            await db.refresh(refund)
+            assert refund.status == "approved" and refund.refund_toman == stage.amount_toman
+            recorded = await staff.post(review_url, data={**data, "action": "record", "reference": "REF-32123"})
+            assert recorded.headers["location"].endswith("resolution-saved")
+            await db.refresh(refund)
+            assert refund.status == "refunded"
+        async with httpx.AsyncClient(transport=transport, base_url=origin) as owner:
+            await owner.post("/orders/access", data={"token": token}, headers={"Origin": origin})
+            assert (await owner.get(download)).status_code == 404
+            assert "بازپرداخت کامل" in (await owner.get(order)).text
+    finally:
+        app.dependency_overrides.pop(get_session, None)

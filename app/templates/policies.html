@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>شرایط سفارش و پشتیبانی · چیتوپروژه</title>
+  <link rel="icon" href="/assets/badge.webp" type="image/webp">
+  <link rel="stylesheet" href="/assets/site.css">
+  <link rel="stylesheet" href="/static/customer.css">
+  <script src="/assets/site.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">رفتن به محتوا</a>
+  <header class="shell site-header">
+    <a class="wordmark" href="/"><img class="customer-mark" src="/assets/badge.webp" width="48" height="48" alt=""><span dir="ltr">ChitoProject</span></a>
+    <nav aria-label="منوی صفحات عمومی"><a href="/about">دربارهٔ ما</a><a href="/contact">تماس</a></nav>
+    <a class="header-action" href="/account">پنل مشتری</a>
+  </header>
+  <main class="shell customer-main" id="main">
+    <h1>شرایط سفارش و پشتیبانی</h1>
+    <section class="customer-panel customer-section" id="terms">
+      <h2>برآورد، پرداخت و تحویل</h2>
+      <p>شرح و فایل‌های موردنیاز را در ربات ثبت کن. قبل از شروع باید دربارهٔ محدودهٔ کار، زمان‌بندی و مبلغ توافق کنیم. قیمت پروژهٔ سفارشی بر اساس دامنهٔ کار و زمان تحویل تعیین می‌شه. هزینهٔ قطعات، مستندات و پاورپوینت، و ویدیوی توضیح پروژه جدا برآورد می‌شن.</p>
+      <p>پرداخت آنلاین از صفحهٔ سفارش انجام می‌شه. بعد از تأیید تراکنش، فایل همان مرحله در پنل و گفتگوی ربات قابل دریافت است. هماهنگی تحویل فیزیکی و هزینهٔ ارسال پیش از ارسال انجام می‌شه.</p>
+    </section>
+    <section class="customer-panel customer-section" id="support">
+      <h2>تماس، تغییر و لغو سفارش</h2>
+      <p>درخواست لغو یا بازپرداخت را در پنل همان سفارش ثبت کن. شرایط هر مرحله پیش از رفتن به درگاه نمایش داده می‌شود. در صورت مشکل در دسترسی، کد سفارش را برای پشتیبانی بفرست.</p>
+      {% if business_address or business_phone %}
+      <address class="customer-address">
+        <strong>چیتوپروژه · طراحی و کمک به ساخت پروژه‌های دانشجویی</strong>
+        {% if business_address %}<span>{{ business_address }}</span>{% endif %}
+        {% if business_postal_code %}<span>کدپستی <bdi>{{ business_postal_code }}</bdi></span>{% endif %}
+        {% if business_phone %}<a href="tel:{{ business_phone }}"><bdi>{{ business_phone }}</bdi></a>{% endif %}
+      </address>
+      {% endif %}
+      <div class="customer-actions"><a class="customer-primary" href="https://t.me/ChitoProject_bot">پشتیبانی تلگرام</a><a class="customer-quiet" href="https://ble.ir/chitoprojectbot">پشتیبانی بله</a></div>
+    </section>
+    <section class="customer-panel customer-section" id="privacy">
+      <h2>حریم خصوصی</h2>
+      <p>شرح سفارش، پیام‌ها و فایل‌هایی که می‌فرستی برای بررسی، انجام و پشتیبانی همان سفارش در اختیار اعضای مجاز تیم قرار می‌گیرن. دریافت و اعتبارسنجی اطلاعات کارت در صفحهٔ زرین‌پال انجام می‌شه. چیتوپروژه شمارهٔ پیگیری و وضعیت تراکنش را برای تطبیق با سفارش ثبت می‌کنه.</p>
+    </section>
+  </main>
+  <footer class="site-footer"><div class="shell footer-inner"><a href="/">چیتوپروژه</a><div><a href="/about">دربارهٔ ما</a><a href="/contact">تماس</a><a href="/policies#privacy">حریم خصوصی</a></div></div></footer>
+</body>
+</html>

@@ -41,6 +41,16 @@ class Customer(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, onupdate=now_utc)
 
 
+class CustomerWebSession(Base):
+    __tablename__ = "customer_web_sessions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    customer_id: Mapped[str] = mapped_column(ForeignKey("customers.id", ondelete="CASCADE"), index=True)
+    token_digest: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    csrf_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
 class AdminUser(Base):
     __tablename__ = "admin_users"
 
@@ -148,6 +158,7 @@ class Project(Base):
     conversation_id: Mapped[str] = mapped_column(ForeignKey("conversations.id", ondelete="RESTRICT"), index=True)
     title: Mapped[str] = mapped_column(String(180))
     subject_area: Mapped[str] = mapped_column(String(40), default="computer", server_default="computer")
+    parts_source: Mapped[str | None] = mapped_column(String(16), nullable=True)
     description: Mapped[str] = mapped_column(Text)
     deadline_note: Mapped[str] = mapped_column(String(120), default="")
     budget_toman: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
@@ -195,6 +206,7 @@ class PaymentStage(Base):
     stage_count: Mapped[int] = mapped_column(Integer)
     title: Mapped[str] = mapped_column(String(140))
     amount_toman: Mapped[int] = mapped_column(BigInteger)
+    amount_breakdown: Mapped[dict[str, int]] = mapped_column(JSON, default=dict, server_default="{}")
     version: Mapped[int] = mapped_column(Integer, default=1)
     revision_requests: Mapped[int] = mapped_column(Integer, default=0)
     status: Mapped[str] = mapped_column(String(24), default="preview_pending")
@@ -207,6 +219,23 @@ class PaymentStage(Base):
     gateway_authority: Mapped[str | None] = mapped_column(String(36), unique=True, index=True)
     gateway_reference: Mapped[str | None] = mapped_column(String(36), unique=True, index=True)
     verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    terms_version: Mapped[str | None] = mapped_column(String(24), nullable=True)
+
+
+class OrderResolution(Base):
+    __tablename__ = "order_resolutions"
+    __table_args__ = (Index("ix_order_resolutions_project_created", "project_id", "created_at"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"))
+    stage_id: Mapped[str | None] = mapped_column(ForeignKey("payment_stages.id", ondelete="RESTRICT"), nullable=True)
+    status: Mapped[str] = mapped_column(String(16), default="pending")
+    reason: Mapped[str] = mapped_column(Text, default="")
+    decision: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    review_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    refund_toman: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    refund_reference: Mapped[str | None] = mapped_column(String(80), unique=True, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
 
 
 class ProjectEvent(Base):
@@ -246,6 +275,7 @@ class Attachment(Base):
     mime_type: Mapped[str] = mapped_column(String(120))
     sha256: Mapped[str] = mapped_column(String(64), index=True)
     size_bytes: Mapped[int] = mapped_column(BigInteger)
+    purpose: Mapped[str | None] = mapped_column(String(24), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
 
 

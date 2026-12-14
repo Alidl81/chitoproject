@@ -40,6 +40,7 @@ from app.models import (
     ProjectDeliveryFile,
     now_utc,
 )
+from app.order_resolution import fully_refunded
 from app.permissions import has_permission
 from app.web.common import format_local
 
@@ -238,9 +239,7 @@ async def _send_stage_job(db, adapter, row, conversation):
             caption += f"\nمبلغ: {stage.amount_toman:,} تومان"
         await adapter.send_preview_video(row.chat_id, asset_path(stage.preview_key), caption, keyboard)
         return
-    if stage.website_checkout:
-        raise ProviderError("use_website_checkout", permanent=True)
-    if operation == "stage_card" and stage.status == "awaiting_payment" and stage_configured(conversation.platform, stage):
+    if operation == "stage_card" and not stage.website_checkout and stage.status == "awaiting_payment" and stage_configured(conversation.platform, stage):
         if stage.deadline and is_expired(stage):
             raise ProviderError("payment_expired", permanent=True)
         card = card_number()
@@ -253,7 +252,9 @@ async def _send_stage_job(db, adapter, row, conversation):
         if stage.deadline is None:
             stage.deadline = deadline
         return
-    if stage.status == "paid" and stage.verified_at:
+    if stage.status == "paid" and stage.verified_at and (not stage.website_checkout or stage.gateway_reference):
+        if stage.website_checkout and await fully_refunded(db, stage.id):
+            raise ProviderError("stage_refunded", permanent=True)
         if operation == "stage_zip":
             await adapter.send_document(row.chat_id, asset_path(stage.archive_key), f"project-stage-{stage.number}.zip",
                                         "application/zip", "فایل رمزدار این مرحله")

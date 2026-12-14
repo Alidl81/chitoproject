@@ -13,24 +13,38 @@ https://chitoproject.ir:9443 {
         Referrer-Policy "no-referrer"
         X-Content-Type-Options "nosniff"
         X-Frame-Options "DENY"
-        Content-Security-Policy "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+        Strict-Transport-Security "max-age=31536000"
+        Content-Security-Policy "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self' https://payment.zarinpal.com"
     }
 
     root * /var/www/chitoproject-site/current
+    header / Cache-Control "no-store"
 
-    @entry path / /orders /orders/
-    handle @entry {
+    handle / {
         rewrite * /index.html
         file_server
     }
+    redir /orders/ /orders 308
+    redir /account/ /account 308
+    @app path /about /contact /policies /orders /orders/* /account /account/* /static/checkout.css /static/checkout.js /static/customer.css /static/customer.js
+    handle @app {
+        request_body {
+            max_size 110MB
+        }
+        reverse_proxy 127.0.0.1:8000 {
+            header_up Host chitoproject.ir
+            header_down -Content-Security-Policy
+        }
+    }
     handle /site-content.json {
         reverse_proxy 127.0.0.1:8000 {
-            header_up Host 46.249.107.214
+            header_up Host chitoproject.ir
             header_up -Cookie
         }
     }
-    @assets path /assets/site.css /assets/site.js /assets/mascot.webp /assets/badge.webp /assets/vazirmatn.woff2 /static/checkout.css
+    @assets path /assets/site.css /assets/site.js /assets/mascot.webp /assets/badge.webp /assets/vazirmatn.woff2
     handle @assets {
+        header Cache-Control "public, max-age=86400"
         file_server
     }
     handle {

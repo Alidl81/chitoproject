@@ -36,6 +36,12 @@ async def test_public_site_content_and_admin_permissions(db_context):
             transport=httpx.ASGITransport(app=app), base_url="http://testserver",
         ) as client:
             assert (await client.get("/site-content.json")).json() == DEFAULTS
+            about = await client.get("/about")
+            assert about.status_code == 200
+            assert "پروژه‌های دانشجویی" in about.text
+            contact = await client.get("/contact")
+            assert contact.status_code == 200
+            assert "تماس با چیتوپروژه" in contact.text
             assert (await client.get("/admin/site")).status_code == 303
             token, csrf = tokens[Role.REVIEWER]
             client.cookies.set(COOKIE_NAME, token, path="/admin")

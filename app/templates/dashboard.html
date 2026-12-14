@@ -10,6 +10,7 @@
 <a class="button secondary" href="/admin/conversations">{{ unread }} پیام و درخواست خوانده‌نشده</a>
 {% endif %}
 {% if can_reports %}<a class="button secondary" href="/admin/stats">گزارش آماری ربات</a>{% endif %}
+{% if resolutions_pending %}<a class="button secondary" href="/admin/projects?resolution=open">{{ resolutions_pending }} درخواست لغو یا بازپرداخت باز</a>{% endif %}
 {% if can_projects %}
 <div class="stat-grid">
   <article class="stat-card accent-amber"><span class="stat-symbol">◈</span><span class="stat-label">درخواست‌های موجود</span><strong>{{ total }}</strong><small>در فهرست پروژه‌ها</small></article>

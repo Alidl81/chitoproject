@@ -1,6 +1,6 @@
 # ChitoProject
 
-A private Telegram and Bale platform for receiving, tracking, and coordinating student projects. The current customer intake begins with a short discipline choice and exposes only the active Computer option.
+A Telegram and Bale platform for receiving and coordinating software and hardware project requests. Customers can use their bot account to follow orders, make limited edits, and pay on the website.
 
 The platform includes a customer intake flow, project tracking, a role-based collaboration team, a Persian RTL administration panel, and an archived conversation history. The customer-facing bot keeps the chat compact through edited control messages and inline actions.
 

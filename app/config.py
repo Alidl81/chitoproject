@@ -19,6 +19,9 @@ class Settings(BaseSettings):
     telegram_bot_username: str = ""
     bale_bot_username: str = ""
     checkout_base_url: str = ""
+    business_address: str = ""
+    business_postal_code: str = ""
+    business_phone: str = ""
     zarinpal_merchant_id: SecretStr | None = None
     manual_payment_card: SecretStr | None = None
     payment_archive_key: SecretStr | None = None
