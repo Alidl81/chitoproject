@@ -1,6 +1,6 @@
 # ChitoProject
 
-A Telegram and Bale platform for receiving and coordinating software and hardware project requests. Customers can use their bot account to follow orders, make limited edits, and pay on the website.
+A Telegram and Bale platform for receiving and coordinating software and hardware project requests. Customers can use their bot account to follow orders, make limited edits, upload bank transfer receipts and receive approved files. See [VPS manual payments](docs/MANUAL_PAYMENT_FA.md).
 
 The platform includes a customer intake flow, project tracking, a role-based collaboration team, a Persian RTL administration panel, and an archived conversation history. The customer-facing bot keeps the chat compact through edited control messages and inline actions.
 

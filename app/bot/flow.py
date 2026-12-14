@@ -29,14 +29,17 @@ from app.bot.operations import (
     schedule_reminders,
 )
 from app.bot.payment import (
+    MAX_PACKAGE_BYTES,
     PAYMENT_WINDOW,
     REVISIONS_PER_STAGE,
-    configured_for,
+    cancel_pending,
     is_expired,
     owned_stage,
     stage_configured,
     stage_job,
     stage_payload,
+    submit_receipt,
+    verified,
 )
 from app.bot.review import dismiss_previews, record_decision, support_context
 from app.bot.transport import BotAdapter, ProviderError
@@ -502,7 +505,7 @@ async def _project_list(db: AsyncSession, conversation: Conversation, update: di
     rows = list((await db.scalars(query.order_by(Project.updated_at.desc()).limit(12))).all())
     keyboard = [[_button((p.title[:38] + remaining_label(p)) if staff else f"{p.public_id} · {p.title[:22]}",
                          f"{'a' if staff else 'c'}:project:{p.public_id}")] for p in rows]
-    if not staff and settings.checkout_base_url and website_enabled():
+    if not staff and website_enabled():
         keyboard.append([_button("ورود به پنل مشتری در سایت", "c:web")])
     keyboard.append([_button("بازگشت به منو", "a:home" if staff else "c:home")])
     text = ("یکی از درخواست‌ها را برای مشاهدهٔ وضعیت انتخاب کن." if rows
@@ -904,7 +907,10 @@ async def _capture_delivery(db: AsyncSession, adapter: BotAdapter, staff: AdminU
     keyboard = [[_button("ارسال برای بررسی", f"a:ds:{delivery.id}", style="success")],
                 [_button("بازگشت", "a:home")]]
     limit = min(settings.max_upload_mb, 20) * 1024 * 1024
-    limit = min(limit, settings.max_archive_mb * 1024 * 1024 - sum(f.size_bytes for f in files))
+    capacity = settings.max_archive_mb * 1024 * 1024
+    if project.staged_payment:
+        capacity = min(capacity, MAX_PACKAGE_BYTES - 100_000)
+    limit = min(limit, capacity - sum(f.size_bytes for f in files))
     try:
         if len(files) >= 10:
             raise UploadRejected()
@@ -946,7 +952,7 @@ async def _submit_delivery(db: AsyncSession, staff: AdminUser, delivery_id: str)
                 f"delivery-review:{delivery.id}:{manager.id}", keyboard=[
                     [_button("دریافت فایل برای بررسی", f"a:df:{delivery.id}", style="primary"),
                      _button("پنل", url=f"{settings.public_base_url.rstrip('/')}/admin/projects/{project.id}")],
-                    [_button("تأیید تحویل", f"a:da:{delivery.id}", style="success"),
+                    [*([] if project.staged_payment else [_button("تأیید تحویل", f"a:da:{delivery.id}", style="success")]),
                      _button("برگرداندن برای اصلاح", f"a:dr:{delivery.id}", style="danger")],
                 ],
             )
@@ -986,7 +992,7 @@ async def _request_review_files(db: AsyncSession, chat: Conversation, staff: Adm
         return
     files = await db.scalars(select(ProjectDeliveryFile).where(ProjectDeliveryFile.delivery_id == delivery_id))
     await _queue_ui(db, chat, "فایل‌ها برای بررسی در صف قرار گرفتند.", [[
-        _button("تأیید تحویل", f"a:da:{delivery_id}", style="success"),
+        *([] if project.staged_payment else [_button("تأیید تحویل", f"a:da:{delivery_id}", style="success")]),
         _button("برگرداندن", f"a:dr:{delivery_id}", style="danger"),
     ], [_button("منوی اصلی", "a:home")]], update)
     for file in files:
@@ -1094,13 +1100,20 @@ async def _stage_action(db: AsyncSession, chat: Conversation, action: str, stage
     if not pair:
         await _queue_ui(db, chat, "این نسخه در دسترس نیست.", [[_button("پیگیری", "c:projects")]], update)
         return
-    stage, _ = pair
+    stage, project = pair
     payload = stage_payload(stage)
+    if stage.status == "paid" and (not verified(stage) or await fully_refunded(db, stage.id)):
+        await _queue_ui(db, chat, "این مرحله برای دانلود در دسترس نیست. وضعیت پرداخت را در پنل بررسی کن.",
+                        [[_button("پیگیری", "c:projects")]], update)
+        return
+    if action in {"pa", "pc"} and (project.status != "in_progress" or await cancel_pending(db, project.id)):
+        await _queue_ui(db, chat, "ابتدا درخواست لغو باید بررسی شود.", [[_button("پیگیری", "c:projects")]], update)
+        return
     back = [_button("بازگشت", "c:projects")]
+    if stage.website_checkout and stage.status in {"preview_pending", "awaiting_payment"} and settings.payment_mode == "manual_card":
+        await _queue_ui(db, chat, "این مرحله مربوط به درگاه قبلیه. قبل از واریز با پشتیبانی هماهنگ کن.", [back], update)
+        return
     if stage.website_checkout and stage.status in {"awaiting_payment", "paid"}:
-        if stage.status == "paid" and await fully_refunded(db, stage.id):
-            await _queue_ui(db, chat, "بازپرداخت کامل این مرحله ثبت شد. شمارهٔ پیگیری در پنل مشتری در دسترسه.", [back], update)
-            return
         if action == "pk" and stage.status == "paid" and stage.verified_at and stage.gateway_reference:
             await stage_job(db, chat, stage, "stage_zip")
             await _queue_ui(db, chat, "فایل این مرحله در صف ارسال قرار گرفت.", [back], update)
@@ -1146,9 +1159,7 @@ async def _stage_action(db: AsyncSession, chat: Conversation, action: str, stage
             ], update)
             return
         await stage_job(db, chat, stage, "stage_card")
-        await _queue_ui(db, chat, "تأیید شد؛ اطلاعات پرداخت می‌رسه.", [
-            [_button("ارسال رسید", f"c:pe:{payload}")], back,
-        ], update)
+        await _queue_ui(db, chat, "تأیید شد. اطلاعات واریز و دکمهٔ ارسال رسید در پیام جداگانه می‌رسه.", [back], update)
         return
     if action == "pc" and stage.status == "awaiting_payment" and (not stage.deadline or not is_expired(stage)):
         await stage_job(db, chat, stage, "stage_card")
@@ -1202,16 +1213,11 @@ async def _stage_input(db: AsyncSession, adapter: BotAdapter, chat: Conversation
         return
     try:
         document = await _download_team_document(adapter, message, min(settings.max_upload_mb, 10) * 1024 * 1024)
-        if document.mime_type not in {"image/png", "image/jpeg", "image/webp", "application/pdf"}:
-            document.path.unlink(missing_ok=True)
-            raise UploadRejected()
+        await db.refresh(project, with_for_update=True)
+        await submit_receipt(db, project, stage, document)
     except (ValueError, OSError, ProviderError):
         await _queue_ui(db, chat, "رسید رو به شکل عکس یا PDF بفرست.", [[_button("انصراف", "c:home")]], update)
         return
-    stage.receipt_key = document.stored_key
-    stage.status = "receipt_pending"
-    db.add(ProjectEvent(project_id=project.id, actor_type="customer", actor_id=chat.customer_id,
-                        event_type="stage_receipt", note=f"رسید مرحلهٔ {stage.number} برای بررسی ثبت شد.", private=True))
     await _show_home(db, chat, update, notice="رسید ثبت شد و در انتظار بررسیه.")
 
 
@@ -1250,7 +1256,7 @@ async def handle_update(db: AsyncSession, platform: str, update: dict[str, Any],
         conversation.customer_id = identity.customer_id
     staff = await db.get(AdminUser, identity.admin_id) if identity.admin_id else None
     inbound = None
-    if not callback and ("message" in update or "edited_message" in update):
+    if not callback and conversation.state != "stage_receipt" and ("message" in update or "edited_message" in update):
         inbound = await _archive_inbound(db, conversation, update, message, user, edited="edited_message" in update)
         await db.flush()
 
@@ -1294,7 +1300,7 @@ async def handle_update(db: AsyncSession, platform: str, update: dict[str, Any],
         if data == "c:projects" and not staff:
             await _project_list(db, conversation, update, identity.customer_id)
             return
-        if data == "c:web" and not staff and settings.checkout_base_url and website_enabled() and identity.customer_id:
+        if data == "c:web" and not staff and website_enabled() and identity.customer_id:
             login = await customer_login_link(db, identity.customer_id)
             await _queue_ui(db, conversation, "این لینک ورود شخصیه، یک بار کار می‌کنه و تا ۱۰ دقیقه اعتبار داره.",
                             [[_button("ورود به پنل سایت", url=login)], [_button("بازگشت", "c:projects")]], update)
@@ -1727,7 +1733,7 @@ async def _create_project(db: AsyncSession, conversation: Conversation, customer
         deadline_note=str(draft.get("deadline_note", ""))[:120],
         budget_toman=draft.get("budget_toman"), status="submitted",
         requested_extras=[key for key in EXTRAS if key in draft.get("extras", [])],
-        staged_payment=configured_for(conversation.platform),
+        staged_payment=True,
     )
     db.add(project)
     await db.flush()

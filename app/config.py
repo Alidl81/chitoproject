@@ -7,7 +7,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore", hide_input_in_errors=True)
 
     app_env: str = "development"
     app_name: str = "ChitoProject"
@@ -23,6 +23,9 @@ class Settings(BaseSettings):
     business_postal_code: str = ""
     business_phone: str = ""
     zarinpal_merchant_id: SecretStr | None = None
+    payment_mode: str = "manual_card"
+    zarinpal_enabled: bool = False
+    manual_payment_holder: SecretStr | None = None
     manual_payment_card: SecretStr | None = None
     payment_archive_key: SecretStr | None = None
     uploads_dir: Path = Path("./data/uploads")
@@ -46,6 +49,8 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_runtime_configuration(self) -> "Settings":
+        if self.payment_mode not in {"manual_card", "zarinpal"}:
+            raise ValueError("Invalid PAYMENT_MODE")
         if self.max_upload_mb < 1 or self.max_upload_mb > 100:
             raise ValueError("MAX_UPLOAD_MB must be between 1 and 100")
         if self.max_archive_mb < 20 or self.max_archive_mb > 10000:

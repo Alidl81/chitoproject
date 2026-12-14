@@ -25,11 +25,13 @@ from app.bot.operations import TERMINAL, cancel_reminders, enqueue_text, schedul
 from app.bot.payment import (
     PAYMENT_WINDOW,
     asset_path,
+    cancel_pending,
     configured_for,
     create_encrypted_archive,
     is_expired,
     stage_configured,
     stage_job,
+    verified,
 )
 from app.bot.review import dismiss_previews
 from app.calendar_fa import from_solar, parse_solar, solar_date, solar_parts
@@ -204,15 +206,20 @@ async def dashboard(request: Request, db: AsyncSession = Depends(get_session)):
     total_customers = int(await db.scalar(select(func.count(func.distinct(Project.customer_id))).where(*scope)) or 0)
     recent = list(await db.scalars(select(Project).where(*scope).order_by(Project.updated_at.desc()).limit(8)))
     members = int(await db.scalar(select(func.count(AdminUser.id)).where(AdminUser.active.is_(True))) or 0) if has_permission(admin.role, "team.invite") else None
+    pending_receipts = []
     resolutions_pending = None
-    if has_permission(admin.role, "projects.manage"):
+    if has_permission(admin.role, "payments.review"):
+        pending_receipts = (await db.execute(select(Project, PaymentStage).join(PaymentStage).where(
+            PaymentStage.status == "receipt_pending", PaymentStage.website_checkout.is_(False),
+            Project.archived_at.is_(None),
+        ).order_by(Project.updated_at, PaymentStage.number))).all()
         resolutions_pending = await db.scalar(select(func.count(OrderResolution.id)).join(Project).where(
             OrderResolution.status.in_(("pending", "approved")), Project.archived_at.is_(None),
         ))
     return _page(request, "dashboard.html", admin, auth, total=total, counts=counts,
                  active_projects=active_projects, total_customers=total_customers,
                  recent=recent, status_labels=STATUS_LABELS, members=members, unread=unread,
-                 resolutions_pending=resolutions_pending)
+                 resolutions_pending=resolutions_pending, pending_receipts=pending_receipts)
 
 
 @router.get("/stats")
@@ -319,6 +326,8 @@ async def project_actions(request: Request, db: AsyncSession = Depends(get_sessi
         target not in _available_statuses(row, admin) for row in rows
     )):
         return redirect("/admin/projects", "invalid-transition")
+    if (action == "archive" or target == "canceled") and await _pending_receipt(db, ids):
+        return redirect("/admin/projects", "resolution-payment-open")
     for row in rows:
         if action == "archive":
             row.archived_at = now_utc()
@@ -376,6 +385,8 @@ async def project_detail(project_id: str, request: Request, db: AsyncSession = D
     resolutions = list(await db.scalars(select(OrderResolution).where(OrderResolution.project_id == project.id)
                                         .order_by(OrderResolution.created_at.desc())))
     return _page(request, "project_detail.html", admin, auth, project=project, customer=customer,
+                 manual_mode=settings.payment_mode == "manual_card",
+                 receipt_tokens={s.id: digest_token(s.receipt_key) for s in stages if s.receipt_key},
                  stages=stages, stage_available=bool(conversation and configured_for(conversation.platform)),
                  resolutions=resolutions, resolution_statuses=RESOLUTION_STATUSES, refund_labels=REFUND_LABELS,
                  deliveries=deliveries, delivery_files=delivery_files, conversation=conversation, transcript=transcript, transcript_files=transcript_files, events=events, attachments=attachments,
@@ -388,7 +399,7 @@ async def review_resolution(project_id: str, resolution_id: str, request: Reques
                             action: str = Form(""), decision: str = Form(""), costs: int = Form(0),
                             note: str = Form(""), outside_right: str = Form(""), reference: str = Form(""),
                             db: AsyncSession = Depends(get_session)):
-    guard = await _guard(request, db, "projects.manage", post=True)
+    guard = await _guard(request, db, "payments.review", post=True)
     if not isinstance(guard, tuple):
         return guard
     admin, _ = guard
@@ -400,7 +411,7 @@ async def review_resolution(project_id: str, resolution_id: str, request: Reques
         return redirect(target, "resolution-invalid")
     if item.status == "pending" and action == "approve" and item.stage_id:
         stage = await db.get(PaymentStage, item.stage_id)
-        if not stage or stage.project_id != project.id or not stage.website_checkout or stage.status != "paid" or not stage.verified_at or not stage.gateway_reference:
+        if not stage or stage.project_id != project.id or not verified(stage):
             return redirect(target, "resolution-invalid")
         if decision != "full" and (outside_right != "yes" or not note or costs <= 0):
             return redirect(target, "resolution-invalid")
@@ -417,7 +428,7 @@ async def review_resolution(project_id: str, resolution_id: str, request: Reques
     elif item.status == "pending" and not item.stage_id and action == "cancel":
         charged_or_open = await db.scalar(select(PaymentStage.id).where(
             PaymentStage.project_id == project.id,
-            ((PaymentStage.status == "paid") & ~full_refund_condition())
+            (PaymentStage.status == "receipt_pending") | ((PaymentStage.status == "paid") & ~full_refund_condition())
             | ((PaymentStage.status != "paid") & PaymentStage.gateway_authority.is_not(None)),
         ).limit(1))
         if charged_or_open or project.archived_at or "canceled" not in _available_statuses(project, admin):
@@ -444,7 +455,7 @@ async def publish_payment_stage(project_id: str, request: Request, db: AsyncSess
                                 amount_toman: int = Form(0), delivery_id: str = Form(""),
                                 parts_cost: int = Form(0), docs_cost: int = Form(0), video_cost: int = Form(0),
                                 video: UploadFile | None = File(None)):
-    guard = await _guard(request, db, "projects.manage", post=True)
+    guard = await _guard(request, db, "payments.review", post=True)
     if not isinstance(guard, tuple):
         return guard
     admin, _ = guard
@@ -469,7 +480,7 @@ async def publish_payment_stage(project_id: str, request: Request, db: AsyncSess
     previous = await db.scalar(select(PaymentStage).where(
         PaymentStage.project_id == project.id, PaymentStage.number == number - 1,
     )) if number > 1 else None
-    if (number > 1 and (not previous or previous.status != "paid" or previous.stage_count != stage_count)
+    if (number > 1 and (not previous or not verified(previous) or previous.stage_count != stage_count)
             or stage and (stage.status != "changes_requested" or stage.stage_count != stage_count
                           or stage.amount_toman != amount_toman or stage.title != title.strip()[:140]
                           or breakdown != (stage.amount_breakdown or {"project": stage.amount_toman}))):
@@ -488,12 +499,12 @@ async def publish_payment_stage(project_id: str, request: Request, db: AsyncSess
         if preview:
             preview.path.unlink(missing_ok=True)
         return redirect(target, "stage-invalid")
-    old = (stage.preview_key, stage.archive_key) if stage else ()
     if not stage:
         stage = PaymentStage(id=stage_id, project_id=project.id, number=number, stage_count=stage_count,
                              title=title.strip()[:140], amount_toman=amount_toman,
-                             amount_breakdown=breakdown, website_checkout=True)
+                             amount_breakdown=breakdown)
         db.add(stage)
+    stage.website_checkout = settings.payment_mode == "zarinpal"
     stage.delivery_id = delivery_id
     stage.version, stage.status = version, "preview_pending"
     stage.preview_key, stage.archive_key = preview.stored_key, archive_key
@@ -508,19 +519,14 @@ async def publish_payment_stage(project_id: str, request: Request, db: AsyncSess
         preview.path.unlink(missing_ok=True)
         asset_path(archive_key).unlink(missing_ok=True)
         raise
-    for key in old:
-        try:
-            asset_path(key).unlink(missing_ok=True)
-        except (OSError, ValueError):
-            pass
     return redirect(target, "stage-preview-queued")
 
 
 @router.post("/payment-stages/{stage_id}/receipt")
 async def review_stage_receipt(stage_id: str, request: Request, db: AsyncSession = Depends(get_session),
                                decision: str = Form(""), amount_toman: int = Form(0),
-                               reference: str = Form(""), reason: str = Form("")):
-    guard = await _guard(request, db, "projects.manage", post=True)
+                               reference: str = Form(""), reason: str = Form(""), receipt_token: str = Form("")):
+    guard = await _guard(request, db, "payments.review", post=True)
     if not isinstance(guard, tuple):
         return guard
     admin, _ = guard
@@ -531,8 +537,20 @@ async def review_stage_receipt(stage_id: str, request: Request, db: AsyncSession
     if (not project or project.archived_at or project.status != "in_progress" or not project.staged_payment
             or not chat or chat.customer_id != project.customer_id or chat.admin_id is not None):
         return redirect(target, "stage-invalid")
+    if decision in {"confirm", "reject"} and (
+        not stage.receipt_key or receipt_token != digest_token(stage.receipt_key)
+    ):
+        return redirect(target, "receipt-changed")
     callback = f"{stage.id}:{stage.version}"
-    if decision == "reopen" and stage.status == "awaiting_payment" and is_expired(stage) and stage_configured(chat.platform, stage):
+    if (decision == "manual" and stage.website_checkout and not stage.gateway_authority
+            and not stage.gateway_reference and not stage.verified_at and stage.status in {"preview_pending", "awaiting_payment"}
+            and settings.payment_mode == "manual_card" and configured_for(chat.platform)):
+        stage.website_checkout = False
+        stage.deadline = None
+        if stage.status == "awaiting_payment":
+            await stage_job(db, chat, stage, "stage_card")
+        _audit(db, admin, "stage.manual_enabled", "project", project.id, {"number": stage.number})
+    elif decision == "reopen" and stage.status == "awaiting_payment" and is_expired(stage) and stage_configured(chat.platform, stage):
         if stage.website_checkout:
             stage.deadline = now_utc() + PAYMENT_WINDOW
         else:
@@ -545,18 +563,31 @@ async def review_stage_receipt(stage_id: str, request: Request, db: AsyncSession
             db, chat, f"رسید مرحلهٔ {stage.number} تأیید نشد.\nدلیل: {reason.strip()}",
             f"receipt-return:{stage.id}:{random_token(8)}", keyboard=[[{"text": "ارسال رسید", "callback_data": f"c:pe:{callback}"}]],
         )
+        project.updated_at = now_utc()
+        db.add(ProjectEvent(project_id=project.id, actor_type="admin", actor_id=str(admin.id),
+                            event_type="receipt_rejected", note=f"مرحلهٔ {stage.number} · {reason.strip()}", private=False))
         _audit(db, admin, "stage.receipt_rejected", "project", project.id, {"number": stage.number, "reason": reason.strip()})
     elif decision == "confirm" and not stage.website_checkout and stage.status == "receipt_pending" and stage.receipt_key and stage_configured(chat.platform, stage):
-        reference = reference.strip().translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789"))
-        if amount_toman != stage.amount_toman or not re.fullmatch(r"[0-9A-Za-z-]{4,80}", reference):
+        reference = reference.strip().upper().translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789"))
+        if await cancel_pending(db, project.id):
+            return redirect(target, "resolve-cancel-first")
+        if amount_toman != stage.amount_toman or not re.fullmatch(r"[0-9A-Z][0-9A-Z-]{3,79}", reference):
             return redirect(target, "stage-invalid")
-        if await db.scalar(select(PaymentStage.id).where(PaymentStage.bank_reference == reference)):
+        if await db.scalar(select(PaymentStage.id).where(func.upper(PaymentStage.bank_reference) == reference)):
             return redirect(target, "stage-reference-used")
+        try:
+            asset_path(stage.receipt_key)
+            asset_path(stage.archive_key)
+        except ValueError:
+            return redirect(target, "stage-invalid")
         stage.bank_reference, stage.verified_at, stage.status = reference, now_utc(), "paid"
+        project.updated_at = now_utc()
         await stage_job(db, chat, stage, "stage_zip")
         if stage.number == stage.stage_count:
             project.status = "completed"
             await cancel_reminders(db, project.id)
+        db.add(ProjectEvent(project_id=project.id, actor_type="admin", actor_id=str(admin.id),
+                            event_type="stage_paid", note=f"واریز مرحلهٔ {stage.number} تأیید شد.", private=False))
         _audit(db, admin, "stage.receipt_verified", "project", project.id, {"number": stage.number, "amount_toman": amount_toman})
     else:
         return redirect(target, "stage-invalid")
@@ -570,11 +601,11 @@ async def review_stage_receipt(stage_id: str, request: Request, db: AsyncSession
 
 @router.get("/payment-stages/{stage_id}/receipt")
 async def download_stage_receipt(stage_id: str, request: Request, db: AsyncSession = Depends(get_session)):
-    guard = await _guard(request, db, "projects.manage")
+    guard = await _guard(request, db, "payments.review")
     if not isinstance(guard, tuple):
         return guard
     stage = await db.get(PaymentStage, stage_id)
-    if not stage or not stage.receipt_key:
+    if not stage or not stage.receipt_key or stage.website_checkout or request.query_params.get("v") != digest_token(stage.receipt_key):
         return Response(status_code=404)
     try:
         path = asset_path(stage.receipt_key)
@@ -637,11 +668,19 @@ async def project_status(project_id: str, request: Request, db: AsyncSession = D
     project = await db.get(Project, project_id, with_for_update=True)
     if not project:
         return _page(request, "error.html", admin, auth, status_code=404, title="پروژه پیدا نشد", message="این پروژه در دسترس نیست.")
+    if target == "canceled" and await _pending_receipt(db, {project.id}):
+        return redirect(f"/admin/projects/{project.id}", "resolution-payment-open")
     if project.archived_at or target not in _available_statuses(project, admin):
         return redirect(f"/admin/projects/{project.id}", "invalid-transition")
     await _change_status(db, project, admin, target, note)
     await db.commit()
     return redirect(f"/admin/projects/{project.id}", "status-saved")
+
+
+async def _pending_receipt(db: AsyncSession, ids: set[str]) -> bool:
+    return bool(await db.scalar(select(PaymentStage.id).where(
+        PaymentStage.project_id.in_(ids), PaymentStage.status == "receipt_pending",
+    ).limit(1)))
 
 
 def _available_statuses(project: Project, admin: AdminUser):

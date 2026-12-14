@@ -18,13 +18,17 @@ from app.bot.payment import (
     PAYMENT_WINDOW,
     archive_password,
     asset_path,
+    cancel_pending,
+    card_holder,
     card_number,
     is_expired,
     owned_stage,
     stage_configured,
     stage_job,
+    verified,
 )
 from app.bot.transport import BotAdapter, ProviderError, configured_adapters
+from app.checkout import PRICE_LABELS
 from app.config import settings
 from app.database import SessionLocal
 from app.models import (
@@ -225,9 +229,11 @@ async def _send_stage_job(db, adapter, row, conversation):
     pair = await owned_stage(db, conversation, stage_id, int(version), lock=False) if conversation and version.isdecimal() else None
     if not pair:
         raise ProviderError("stage_unavailable", permanent=True)
-    stage, _ = pair
+    stage, project = pair
     payload = row.body
     operation = row.operation
+    if conversation.chat_id != row.chat_id or getattr(row, "platform", conversation.platform) != conversation.platform:
+        raise ProviderError("stage_recipient_changed", permanent=True)
     if operation == "stage_video" and stage.status == "preview_pending":
         keyboard = [[{"text": "عملکرد تأیید شد", "callback_data": f"c:pa:{payload}", "style": "success"}]]
         if stage.revision_requests < 2:
@@ -237,27 +243,31 @@ async def _send_stage_job(db, adapter, row, conversation):
         caption = f"مرحلهٔ {stage.number} از {stage.stage_count} · {stage.title}"
         if not stage.website_checkout:
             caption += f"\nمبلغ: {stage.amount_toman:,} تومان"
+            if len(stage.amount_breakdown or {}) > 1:
+                for key, label in PRICE_LABELS.items():
+                    if stage.amount_breakdown.get(key):
+                        caption += f"\n{label}: {stage.amount_breakdown[key]:,} تومان"
         await adapter.send_preview_video(row.chat_id, asset_path(stage.preview_key), caption, keyboard)
         return
     if operation == "stage_card" and not stage.website_checkout and stage.status == "awaiting_payment" and stage_configured(conversation.platform, stage):
-        if stage.deadline and is_expired(stage):
+        if project.status != "in_progress" or await cancel_pending(db, project.id) or (stage.deadline and is_expired(stage)):
             raise ProviderError("payment_expired", permanent=True)
         card = card_number()
         deadline = stage.deadline or now_utc() + PAYMENT_WINDOW
         await adapter.send_message(
-            row.chat_id, f"مبلغ: {stage.amount_toman:,} تومان\nشماره کارت: {card}\nمهلت پرداخت: {format_local(deadline)} (به وقت تهران)",
+            row.chat_id, f"مبلغ: {stage.amount_toman:,} تومان\nشماره کارت: {card}\nبه نام: {card_holder()}\nمهلت پرداخت: {format_local(deadline)} (به وقت تهران)",
             [[{"text": "کپی شماره کارت", "copy_text": {"text": card}}],
              [{"text": "ارسال رسید", "callback_data": f"c:pe:{payload}"}]],
         )
         if stage.deadline is None:
             stage.deadline = deadline
         return
-    if stage.status == "paid" and stage.verified_at and (not stage.website_checkout or stage.gateway_reference):
-        if stage.website_checkout and await fully_refunded(db, stage.id):
+    if verified(stage) and project.status in {"in_progress", "completed"}:
+        if await fully_refunded(db, stage.id):
             raise ProviderError("stage_refunded", permanent=True)
         if operation == "stage_zip":
             await adapter.send_document(row.chat_id, asset_path(stage.archive_key), f"project-stage-{stage.number}.zip",
-                                        "application/zip", "فایل رمزدار این مرحله")
+                                        "application/zip", f"پرداخت تأیید شد. فایل رمزدار مرحلهٔ {stage.number} · {project.public_id}")
             await stage_job(db, conversation, stage, "stage_secret")
             return
         if operation == "stage_secret":
@@ -299,6 +309,11 @@ async def _dispatch_outbox(row_id: int, adapters: dict[str, BotAdapter]) -> bool
                 else:
                     operation = "send"
                     message_id = None
+            if row.dedupe_key.startswith("receipt-review:"):
+                owner = await session.get(AdminUser, conversation.admin_id) if conversation and conversation.admin_id else None
+                if (not owner or not owner.active or owner.role != "owner" or conversation.chat_id != row.chat_id
+                        or conversation.platform != row.platform or str(owner.id) != row.dedupe_key.split(":")[1]):
+                    raise ProviderError("receipt_owner_unavailable", permanent=True)
             if row.dedupe_key.startswith("deadline:"):
                 project = await session.get(Project, row.dedupe_key.split(":")[1])
                 member = await session.get(AdminUser, conversation.admin_id) if conversation and conversation.admin_id else None

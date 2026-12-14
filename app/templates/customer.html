@@ -66,7 +66,7 @@
       <div><h1>{{ project.title }}</h1><bdi>{{ project.public_id }}</bdi></div>
       <span class="customer-state">{{ statuses.get(project.status, project.status) }}</span>
     </div>
-    {% set messages = {'saved': 'اطلاعات سفارش ذخیره شد.', 'locked': 'این مرحله امکان ویرایش مستقیم نداره. از پشتیبانی ربات کمک بگیر.', 'invalid': 'شرح پروژه باید ۱۰ تا ۵۰۰۰ نویسه و زمان تحویل حداکثر ۱۲۰ نویسه باشه.', 'file': 'نوع یا حجم فایل قابل پذیرش نبود، یا ظرفیت پیوست‌ها پر شده.', 'resolution-saved':'درخواست ثبت شد. نتیجه در همین سفارش نمایش داده می‌شه.', 'resolution-invalid':'در وضعیت فعلی ثبت این درخواست امکان‌پذیر نیست.'} %}
+    {% set messages = {'receipt-saved':'رسید ثبت شد و در انتظار بررسی مالک است.', 'receipt-stale':'وضعیت این مرحله تغییر کرده است. وضعیت فعلی را بررسی کن.', 'receipt-invalid':'عکس یا PDF معتبر تا ۱۰ مگابایت بفرست.', 'saved': 'اطلاعات سفارش ذخیره شد.', 'locked': 'این مرحله امکان ویرایش مستقیم نداره. از پشتیبانی ربات کمک بگیر.', 'invalid': 'شرح پروژه باید ۱۰ تا ۵۰۰۰ نویسه و زمان تحویل حداکثر ۱۲۰ نویسه باشه.', 'file': 'نوع یا حجم فایل قابل پذیرش نبود، یا ظرفیت پیوست‌ها پر شده.', 'resolution-saved':'درخواست ثبت شد. نتیجه در همین سفارش نمایش داده می‌شه.', 'resolution-invalid':'در وضعیت فعلی ثبت این درخواست امکان‌پذیر نیست.'} %}
     {% if result in messages %}<p class="customer-message" role="status">{{ messages[result] }}</p>{% endif %}
     <div class="customer-grid">
       <section class="customer-panel customer-section" aria-labelledby="details-title">
@@ -101,7 +101,34 @@
         <div class="customer-stage">
           <h3>{{ stage.title }}</h3>
           <p>مرحلهٔ {{ stage.number }} از {{ stage.stage_count }} · {{ '{:,}'.format(stage.amount_toman) }} تومان</p>
-          {% if stage.website_checkout and stage.status in ['awaiting_payment', 'paid'] %}
+          {% for key, label in price_labels.items() if stage.amount_breakdown.get(key) and stage.amount_breakdown|length > 1 %}
+          <p>{{ label }} · {{ '{:,}'.format(stage.amount_breakdown[key]) }} تومان</p>
+          {% endfor %}
+          {% if stage.id in refunded %}
+            <p>مبلغ این مرحله کامل بازگردانده شد.</p>
+          {% elif stage.id in passwords %}
+            <p>واریز تأیید شد. فایل ZIP را با 7-Zip باز کن و این رمز را وارد کن.</p>
+            <p>رمز فایل <code dir="ltr">{{ passwords[stage.id] }}</code></p>
+            <a class="customer-primary" href="/account/projects/{{ project.public_id }}/stages/{{ stage.id }}/download">دانلود فایل مرحلهٔ {{ stage.number }}</a>
+          {% elif stage.status == 'receipt_pending' %}
+            <p>رسید به دست ما رسید. بعد از بررسی واریز، نتیجه را همین‌جا و در ربات می‌بینی. دوباره واریز نکن.</p>
+          {% elif not stage.website_checkout and stage.status == 'awaiting_payment' and stage.deadline and project.status == 'in_progress' %}
+            {% if cancelable and not is_expired(stage) and manual_mode and card_number() and card_holder() %}
+              <p>کارت‌به‌کارت به نام {{ card_holder() }}</p>
+              <p><bdi dir="ltr">{{ card_number() }}</bdi></p>
+              <p>مهلت واریز تا {{ format_local(stage.deadline) }} به وقت تهران</p>
+              {% include "order_refund_terms.html" %}
+            {% else %}<p>فعلاً واریز نکن. اگر قبلاً پرداخت کردی رسید همان واریز را بفرست.</p>{% endif %}
+            <form class="customer-form" method="post" enctype="multipart/form-data" action="/account/projects/{{ project.public_id }}/stages/{{ stage.id }}/receipt">
+              <input type="hidden" name="csrf" value="{{ session.csrf_token }}">
+              <label>رسید واریز · عکس یا PDF تا ۱۰ مگابایت
+                <input type="file" name="receipt" accept="image/jpeg,image/png,image/webp,application/pdf" required>
+              </label>
+              <button type="submit" class="customer-primary">ارسال رسید برای بررسی</button>
+            </form>
+          {% elif stage.website_checkout and stage.status == 'awaiting_payment' and manual_mode %}
+            <p>برای بررسی وضعیت پرداخت قبلی با پشتیبانی تماس بگیر. دوباره واریز نکن.</p>
+          {% elif stage.website_checkout and stage.status in ['awaiting_payment', 'paid'] %}
             <a class="customer-primary" href="{{ order_link(stage) }}">{{ 'دریافت فایل و رمز' if stage.status == 'paid' else 'مشاهدهٔ مبلغ و پرداخت' }}</a>
           {% elif stage.status == 'preview_pending' %}
             <p>پیش‌نمایش این مرحله برای بررسی در ربات قرار می‌گیره.</p>
@@ -142,13 +169,13 @@
     </section>
     {% endif %}
     {% if events %}
-    {% set event_labels = {'submitted':'ثبت درخواست', 'status':'وضعیت به‌روز شد', 'reply':'پاسخ تیم', 'delivery_approved':'تحویل تأیید شد', 'customer_updated':'ویرایش سفارش'} %}
+    {% set event_labels = {'receipt_rejected':'نیاز به اصلاح رسید', 'stage_paid':'تأیید پرداخت', 'submitted':'ثبت درخواست', 'status':'وضعیت به‌روز شد', 'reply':'پاسخ تیم', 'delivery_approved':'تحویل تأیید شد', 'customer_updated':'ویرایش سفارش'} %}
     <section class="customer-panel customer-section" aria-labelledby="activity-title">
       <h2 id="activity-title">آخرین رویدادها</h2>
       <ol class="customer-timeline">
         {% for event in events %}
         <li><div><strong>{{ event_labels[event.event_type] }}</strong><time datetime="{{ event.created_at.isoformat() }}">{{ format_local(event.created_at) }}</time></div>
-          {% if event.note and event.event_type in ['status', 'reply'] %}<p>{{ event.note }}</p>{% endif %}</li>
+          {% if event.note and event.event_type in ['status', 'reply', 'receipt_rejected', 'stage_paid'] %}<p>{{ event.note }}</p>{% endif %}</li>
         {% endfor %}
       </ol>
     </section>

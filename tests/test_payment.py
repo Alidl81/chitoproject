@@ -32,6 +32,8 @@ from app.models import (
 @pytest.mark.asyncio
 async def test_payment_stage_is_versioned_and_releases_zip_before_password(db_context, monkeypatch):
     db, _ = db_context
+    monkeypatch.setattr(settings, "payment_mode", "manual_card")
+    monkeypatch.setattr(settings, "manual_payment_holder", SecretStr("Demo"))
     monkeypatch.setattr(settings, "manual_payment_card", SecretStr("0" * 16))
     monkeypatch.setattr(settings, "payment_archive_key", SecretStr("test archive key".ljust(40, "!")))
 
@@ -56,7 +58,7 @@ async def test_payment_stage_is_versioned_and_releases_zip_before_password(db_co
     stage = PaymentStage(project_id=project.id, delivery_id=delivery.id, number=1, stage_count=2, title="نمونه",
                          amount_toman=50000, preview_key="b" * 32, archive_key="c" * 32)
     assert stage_configured("bale", stage)
-    assert not stage_configured("telegram", stage)
+    assert stage_configured("telegram", stage)
     db.add_all([file, stage])
     await db.flush()
 
@@ -110,7 +112,7 @@ async def test_payment_stage_is_versioned_and_releases_zip_before_password(db_co
     archive_job = await db.scalar(select(OutboxMessage).where(OutboxMessage.dedupe_key == f"stage_zip:{payload}"))
     with pytest.raises(ProviderError):
         await _send_stage_job(db, adapter, archive_job, chat)
-    stage.status, stage.verified_at = "paid", now_utc()
+    stage.status, stage.verified_at, stage.bank_reference = "paid", now_utc(), "TEST-REF"
     await _send_stage_job(db, adapter, archive_job, chat)
     secret_job = await db.scalar(select(OutboxMessage).where(OutboxMessage.dedupe_key == f"stage_secret:{payload}"))
     with pytest.raises(ProviderError):

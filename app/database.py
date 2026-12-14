@@ -4,7 +4,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from app.config import settings
 
-engine_options: dict = {"pool_pre_ping": True}
+engine_options: dict = {"pool_pre_ping": True, "hide_parameters": True}
 if settings.database_url.startswith("postgresql+"):
     engine_options.update(pool_size=8, max_overflow=8, pool_timeout=15, pool_recycle=1800)
 engine = create_async_engine(settings.database_url, **engine_options)

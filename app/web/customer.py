@@ -10,10 +10,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.bot.files import UploadRejected, save_document
 from app.bot.flow import MAX_FILES_PER_PROJECT, MAX_TEXT_CHARS, STATUS_LABELS
-from app.bot.payment import asset_path
-from app.checkout import checkout_url, order_link
+from app.bot.payment import (
+    archive_password, asset_path, card_holder, card_number, is_expired, submit_receipt, verified,
+)
+from app.checkout import PRICE_LABELS, order_link
 from app.config import settings
-from app.customer_access import customer_digest
+from app.customer_access import customer_digest, portal_url
 from app.database import get_session
 from app.models import (
     Attachment,
@@ -27,7 +29,7 @@ from app.models import (
     ProjectEvent,
     now_utc,
 )
-from app.order_resolution import RESOLUTION_STATUSES
+from app.order_resolution import RESOLUTION_STATUSES, fully_refunded
 from app.security import random_token
 from app.web.common import render
 
@@ -53,7 +55,7 @@ async def _signed_in(request: Request, db: AsyncSession) -> CustomerWebSession |
 
 
 def _origin(request: Request) -> None:
-    if request.headers.get("origin") != checkout_url():
+    if request.headers.get("origin") != portal_url():
         raise HTTPException(403)
 
 
@@ -76,7 +78,7 @@ async def _project(db: AsyncSession, session: CustomerWebSession, public_id: str
 
 
 def _cookie_secure() -> bool:
-    return settings.is_production or checkout_url().startswith("https://")
+    return settings.is_production or portal_url().startswith("https://")
 
 
 @router.get("")
@@ -133,13 +135,19 @@ async def order(public_id: str, request: Request, db: AsyncSession = Depends(get
                                        .order_by(Attachment.created_at)))
     events = list(await db.scalars(select(ProjectEvent).where(
         ProjectEvent.project_id == project.id, ProjectEvent.private.is_(False),
-        ProjectEvent.event_type.in_(("submitted", "status", "reply", "delivery_approved", "customer_updated")),
+        ProjectEvent.event_type.in_(("submitted", "status", "reply", "delivery_approved", "customer_updated", "receipt_rejected", "stage_paid")),
     ).order_by(ProjectEvent.created_at.desc(), ProjectEvent.id.desc()).limit(12)))
     resolutions = list(await db.scalars(select(OrderResolution).where(OrderResolution.project_id == project.id)
                                         .order_by(OrderResolution.created_at.desc())))
     requested_stages = {item.stage_id for item in resolutions if item.stage_id and item.status != "closed"}
-    refundable = [stage for stage in stages if stage.website_checkout and stage.status == "paid"
-                  and stage.verified_at and stage.gateway_reference and stage.id not in requested_stages]
+    refundable = [stage for stage in stages if verified(stage) and stage.id not in requested_stages]
+    refunded = {item.stage_id for item in resolutions if item.status == "refunded"
+                and any(stage.id == item.stage_id and (item.refund_toman or 0) >= stage.amount_toman for stage in stages)}
+    passwords = {}
+    if project.staged_payment and project.status in {"in_progress", "completed"}:
+        for stage in stages:
+            if not stage.website_checkout and verified(stage) and stage.id not in refunded:
+                passwords[stage.id] = archive_password(stage.id, stage.version)
     cancelable = (project.status not in {"completed", "canceled", "declined"}
                   and not any(item.stage_id is None and item.status == "pending" for item in resolutions))
     delivery = []
@@ -150,8 +158,55 @@ async def order(public_id: str, request: Request, db: AsyncSession = Depends(get
     return render(request, "customer.html", session=session, project=project, statuses=STATUS_LABELS,
                   stages=stages, order_link=order_link, delivery=delivery, attachments=attachments, events=events,
                   resolutions=resolutions, resolution_statuses=RESOLUTION_STATUSES,
-                  refundable=refundable, cancelable=cancelable,
+                  refundable=refundable, cancelable=cancelable, passwords=passwords, refunded=refunded, price_labels=PRICE_LABELS,
+                  is_expired=is_expired, card_number=card_number, card_holder=card_holder,
+                  manual_mode=settings.payment_mode == "manual_card",
                   editable=project.status in EDITABLE_STATUSES, result=request.query_params.get("result"))
+
+
+@router.post("/projects/{public_id}/stages/{stage_id}/receipt")
+async def upload_receipt(public_id: str, stage_id: str, request: Request, csrf: str = Form(""),
+                         receipt: UploadFile = File(...), db: AsyncSession = Depends(get_session)):
+    session = await _signed_in(request, db)
+    if not session:
+        raise HTTPException(403)
+    _csrf(request, session, csrf)
+    stage = await db.scalar(select(PaymentStage).join(Project).where(
+        PaymentStage.id == stage_id, Project.public_id == public_id, Project.customer_id == session.customer_id,
+        PaymentStage.website_checkout.is_(False),
+    ).with_for_update(of=PaymentStage))
+    if not stage:
+        raise HTTPException(404)
+    project = await _project(db, session, public_id, lock=True)
+    target = f"/account/projects/{project.public_id}?result="
+    if stage.status != "awaiting_payment" or not stage.deadline:
+        return RedirectResponse(target + "receipt-stale", status_code=303)
+    try:
+        document = await run_in_threadpool(save_document, receipt.file, receipt.filename or "",
+                                           min(settings.max_upload_mb, 10) * 1024 * 1024)
+        await submit_receipt(db, project, stage, document)
+    except (UploadRejected, OSError):
+        return RedirectResponse(target + "receipt-invalid", status_code=303)
+    await db.commit()
+    return RedirectResponse(target + "receipt-saved", status_code=303)
+
+
+@router.get("/projects/{public_id}/stages/{stage_id}/download")
+async def manual_download(public_id: str, stage_id: str, request: Request, db: AsyncSession = Depends(get_session)):
+    session = await _signed_in(request, db)
+    if not session:
+        raise HTTPException(404)
+    project = await _project(db, session, public_id)
+    stage = await db.get(PaymentStage, stage_id)
+    if (not stage or stage.project_id != project.id or stage.website_checkout or not project.staged_payment
+            or project.status not in {"in_progress", "completed"} or not verified(stage) or await fully_refunded(db, stage.id)):
+        raise HTTPException(404)
+    try:
+        path = asset_path(stage.archive_key)
+    except ValueError as exc:
+        raise HTTPException(404) from exc
+    return FileResponse(path, filename=f"chitoproject-stage-{stage.number}.zip", media_type="application/zip",
+                        headers={"Cache-Control": "private, no-store"})
 
 
 @router.post("/projects/{public_id}/resolution")
@@ -167,11 +222,8 @@ async def request_resolution(public_id: str, request: Request, csrf: str = Form(
     if len(reason) > 1000:
         return RedirectResponse(address + "resolution-invalid", status_code=303)
     if stage_id:
-        paid = await db.scalar(select(PaymentStage.id).where(
-            PaymentStage.id == stage_id, PaymentStage.project_id == project.id, PaymentStage.website_checkout.is_(True),
-            PaymentStage.status == "paid", PaymentStage.verified_at.is_not(None), PaymentStage.gateway_reference.is_not(None),
-        ))
-        if not paid:
+        paid = await db.get(PaymentStage, stage_id)
+        if not paid or paid.project_id != project.id or not verified(paid):
             raise HTTPException(404)
     elif project.status in {"completed", "canceled", "declined"}:
         return RedirectResponse(address + "resolution-invalid", status_code=303)

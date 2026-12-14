@@ -10,6 +10,9 @@
 <a class="button secondary" href="/admin/conversations">{{ unread }} پیام و درخواست خوانده‌نشده</a>
 {% endif %}
 {% if can_reports %}<a class="button secondary" href="/admin/stats">گزارش آماری ربات</a>{% endif %}
+{% for project, stage in pending_receipts %}
+<a class="button secondary" href="/admin/projects/{{ project.id }}#payments">بررسی رسید · {{ project.public_id }} · مرحلهٔ {{ stage.number }} · {{ '{:,}'.format(stage.amount_toman) }} تومان</a>
+{% endfor %}
 {% if resolutions_pending %}<a class="button secondary" href="/admin/projects?resolution=open">{{ resolutions_pending }} درخواست لغو یا بازپرداخت باز</a>{% endif %}
 {% if can_projects %}
 <div class="stat-grid">

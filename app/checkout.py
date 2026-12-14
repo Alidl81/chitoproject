@@ -35,6 +35,8 @@ def checkout_url() -> str:
 
 
 def merchant() -> str:
+    if settings.payment_mode != "zarinpal" or not settings.zarinpal_enabled:
+        return ""
     value = settings.zarinpal_merchant_id
     raw = value.get_secret_value().strip() if value else ""
     return raw if re.fullmatch(r"[A-Za-z0-9-]{36}", raw) else ""

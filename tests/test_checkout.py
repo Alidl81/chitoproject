@@ -39,6 +39,8 @@ async def test_website_checkout_unlocks_only_bound_paid_order(db_context, monkey
     origin = "https://shop.example.test"
     authority = "A" + "7" * 35
     monkeypatch.setattr(settings, "checkout_base_url", origin)
+    monkeypatch.setattr(settings, "payment_mode", "zarinpal")
+    monkeypatch.setattr(settings, "zarinpal_enabled", True)
     monkeypatch.setattr(settings, "payment_archive_key", SecretStr("archive test key".ljust(40, "!")))
     customer = Customer(display_name="مینا")
     db.add(customer)

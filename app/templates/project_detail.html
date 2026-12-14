@@ -19,7 +19,7 @@
       <div class="transcript">{% for message in transcript %}<article class="message-bubble {% if message.direction == 'outbound' %}outbound{% elif message.direction == 'event' %}system{% endif %}"><div class="message-meta"><b>{{ message.actor_label or ('مشتری' if message.direction == 'inbound' else 'تیم') }}</b><time>{{ format_local(message.created_at) }}</time>{% if message.revision > 1 %}<span>ویرایش {{ message.revision }}</span>{% endif %}</div><p>{{ message.content }}</p>{% if message.metadata_json.get('delivery_status') == 'failed' %}<small class="text-danger">ارسال ناموفق</small>{% endif %}{% for file in transcript_files if file.message_id == message.id %}<a class="attachment" href="/admin/conversation-files/{{ file.id }}">{{ file.original_name }} ↓</a>{% endfor %}</article>{% else %}<p class="muted">گفتگویی برای این درخواست ثبت نشده است.</p>{% endfor %}</div>
       {% if can_reply and conversation %}<form method="post" enctype="multipart/form-data" action="/admin/projects/{{ project.id }}/reply" class="reply-form"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><label for="reply">پاسخ به مشتری</label><textarea id="reply" name="body" rows="3" maxlength="4000" placeholder="پاسخ کوتاه و روشن بنویسید…"></textarea>{% if can_manage and not project.staged_payment %}<label for="reply-file">پیوست فایل (اختیاری)</label><input id="reply-file" name="file" type="file"><small class="muted">می‌توانید فایل را بدون متن بفرستید. توضیح پیوست حداکثر ۱۰۲۴ نویسه است.</small>{% endif %}<button class="button primary" type="submit">ثبت و ارسال پاسخ</button></form>{% endif %}
     </section>
-    {% if can_manage and resolutions %}
+    {% if admin.role == "owner" and resolutions %}
     <section class="panel-card">
       <h2>درخواست‌های لغو و بازپرداخت</h2>
       {% for item in resolutions %}
@@ -51,9 +51,9 @@
       {% endfor %}
     </section>
     {% endif %}
-    {% if can_manage and (stage_available or stages) %}
+    {% if admin.role == "owner" and (stage_available or stages) %}
     <section class="panel-card">
-      <h2>پرداخت و تحویل مرحله‌ای</h2>
+      <h2 id="payments">پرداخت و تحویل مرحله‌ای</h2>
       {% set stage_labels = {'preview_pending':'منتظر تأیید پیش‌نمایش','changes_requested':'درخواست اصلاح','awaiting_payment':'در انتظار پرداخت','receipt_pending':'رسید در انتظار بررسی','paid':'وصول تأیید شد'} %}
       {% for stage in stages %}
       <details {% if stage.status == 'receipt_pending' %}open{% endif %}>
@@ -64,16 +64,24 @@
         {% if stage.amount_breakdown.get('video') %}<p>ویدئوی توضیح · {{ '{:,}'.format(stage.amount_breakdown.video) }} تومان</p>{% endif %}
         {% if stage.deadline %}<p>پایان مهلت: {{ format_local(stage.deadline) }}</p>{% endif %}
         {% if stage.website_checkout %}<p>پرداخت و تحویل در سایت{% if stage.gateway_reference %} · شماره پیگیری زرین‌پال <bdi>{{ stage.gateway_reference }}</bdi>{% endif %}</p>{% endif %}
+        {% if stage.website_checkout and not stage.gateway_authority and stage.status in ['preview_pending', 'awaiting_payment'] and manual_mode %}
+          <form method="post" action="/admin/payment-stages/{{ stage.id }}/receipt">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button name="decision" value="manual" class="button secondary">تغییر این مرحله به کارت‌به‌کارت</button>
+          </form>
+        {% elif not stage.website_checkout %}<p>کارت‌به‌کارت{% if stage.bank_reference %} · شناسهٔ بانکی <bdi>{{ stage.bank_reference }}</bdi>{% endif %}</p>{% endif %}
         {% if stage.status == 'receipt_pending' %}
-          <a class="button secondary" href="/admin/payment-stages/{{ stage.id }}/receipt">دریافت رسید</a>
+          <a class="button secondary" href="/admin/payment-stages/{{ stage.id }}/receipt?v={{ receipt_tokens[stage.id] }}">دریافت رسید</a>
           <form method="post" action="/admin/payment-stages/{{ stage.id }}/receipt" class="form-stack" data-confirm="مبلغ و شناسه را با گردش واقعی حساب مقصد تطبیق داده‌اید؟">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="receipt_token" value="{{ receipt_tokens[stage.id] }}">
             <label>مبلغ وصول‌شده (تومان)<input name="amount_toman" type="number" min="1" required></label>
             <label>شناسهٔ بانکی<input name="reference" maxlength="80" required></label>
             <button name="decision" value="confirm" class="button primary">تأیید وصول و ارسال فایل</button>
           </form>
           <form method="post" action="/admin/payment-stages/{{ stage.id }}/receipt" class="form-stack">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="receipt_token" value="{{ receipt_tokens[stage.id] }}">
             <label>دلیل رد رسید<textarea name="reason" minlength="5" maxlength="500" required></textarea></label>
             <button name="decision" value="reject" class="button secondary">رد رسید</button>
           </form>

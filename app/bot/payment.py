@@ -1,4 +1,4 @@
-"""Manual, versioned delivery stages used by the Bale checkout flow."""
+"""Versioned payment and private delivery for Telegram, Bale and the customer portal."""
 
 import hashlib
 import hmac
@@ -12,15 +12,19 @@ import pyzipper
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.bot.files import safe_filename
-from app.checkout import website_enabled
+from app.bot.files import StoredUpload, UploadRejected, safe_filename
+from app.bot.operations import enqueue_text, member_chat
+from app.checkout import merchant, website_enabled
 from app.config import settings
 from app.models import (
+    AdminUser,
     Conversation,
+    OrderResolution,
     OutboxMessage,
     PaymentStage,
     Project,
     ProjectDeliveryFile,
+    ProjectEvent,
     now_utc,
 )
 
@@ -35,15 +39,69 @@ def card_number() -> str | None:
     return value if re.fullmatch(r"[0-9]{16}", value) else None
 
 
+def card_holder() -> str:
+    value = settings.manual_payment_holder
+    return value.get_secret_value().strip() if value else ""
+
+
 def configured_for(platform: str) -> bool:
+    if settings.payment_mode == "manual_card":
+        return stage_configured_for_card(platform)
+    return bool(merchant()) and website_enabled() and archive_ready(platform)
+
+
+def archive_ready(platform: str) -> bool:
     key = settings.payment_archive_key
-    return platform in {"telegram", "bale"} and website_enabled() and bool(
+    return platform in {"telegram", "bale"} and bool(
         key and len(key.get_secret_value().encode()) >= 32
     )
 
 
+def stage_configured_for_card(platform: str) -> bool:
+    return settings.payment_mode == "manual_card" and archive_ready(platform) and bool(card_number() and card_holder())
+
+
 def stage_configured(platform: str, stage: PaymentStage) -> bool:
-    return configured_for(platform) if stage.website_checkout else platform == "bale" and bool(card_number())
+    if stage.website_checkout:
+        return settings.payment_mode == "zarinpal" and settings.zarinpal_enabled and website_enabled() and archive_ready(platform)
+    return stage_configured_for_card(platform)
+
+
+def verified(stage: PaymentStage) -> bool:
+    reference = stage.gateway_reference if stage.website_checkout else stage.bank_reference
+    return bool(stage.status == "paid" and stage.verified_at and reference)
+
+
+async def cancel_pending(db: AsyncSession, project_id: str) -> bool:
+    return bool(await db.scalar(select(OrderResolution.id).where(
+        OrderResolution.project_id == project_id, OrderResolution.stage_id.is_(None),
+        OrderResolution.status == "pending",
+    ).limit(1)))
+
+
+async def submit_receipt(db: AsyncSession, project: Project, stage: PaymentStage, document: StoredUpload) -> None:
+    # Called with the stage and project locked and the customer's identity checked.
+    if (stage.project_id != project.id or not project.staged_payment or project.status != "in_progress"
+            or project.archived_at or stage.website_checkout or stage.status != "awaiting_payment"
+            or not stage.deadline or document.mime_type not in {"image/png", "image/jpeg", "image/webp", "application/pdf"}):
+        document.path.unlink(missing_ok=True)
+        raise UploadRejected("invalid receipt")
+    stage.receipt_key = document.stored_key
+    stage.status = "receipt_pending"
+    project.updated_at = now_utc()
+    db.add(ProjectEvent(project_id=project.id, actor_type="customer", actor_id=project.customer_id,
+                        event_type="stage_receipt", note=f"رسید مرحلهٔ {stage.number} برای بررسی ثبت شد.", private=True))
+    owners = await db.scalars(select(AdminUser).where(AdminUser.active.is_(True), AdminUser.role == "owner"))
+    for owner in owners:
+        chat = await member_chat(db, owner, "telegram")
+        if not chat:
+            continue
+        url = f"{settings.public_base_url.rstrip('/')}/admin/projects/{project.id}#payments"
+        await enqueue_text(
+            db, chat, f"رسید جدید · {project.public_id} · مرحلهٔ {stage.number}\nمبلغ مورد انتظار {stage.amount_toman:,} تومان",
+            f"receipt-review:{owner.id}:{document.stored_key}",
+            keyboard=[[{"text": "بررسی رسید در پنل", "url": url}]] if url.startswith("https://") else None,
+        )
 
 
 def asset_path(key: str) -> Path:
@@ -116,7 +174,7 @@ async def stage_job(db: AsyncSession, chat: Conversation, stage: PaymentStage, o
     key = f"{operation}:{stage_payload(stage)}"
     old = await db.scalar(select(OutboxMessage).where(OutboxMessage.dedupe_key == key))
     if old:
-        if old.status in {"failed", "canceled"} or (old.status == "sent" and operation in {"stage_card", "stage_zip", "stage_secret"}):
+        if old.status in {"failed", "canceled"} or (old.status == "sent" and operation in {"stage_video", "stage_card", "stage_zip", "stage_secret"}):
             old.status, old.attempts, old.next_attempt_at = "pending", 0, now_utc()
         return
     db.add(OutboxMessage(

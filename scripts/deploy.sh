@@ -87,12 +87,22 @@ STAGE_DIR=""
 EXPECTED_DIR=""
 APP_BACKUP=""
 ACTIVE_BEFORE=()
+PRIVATE_STAGE=""
+ENV_CHANGED=0
+BRANCH_SWITCHED=0
+MANUAL_BRANCH=codex/vps-manual-payment
 
 rollback_on_failure() {
   local status="$1"
   if [[ "$DEPLOY_SUCCESS" == 1 ]]; then return 0; fi
   if [[ "$SERVICES_STOPPED" == 1 ]]; then
     for unit in "${UNITS[@]}"; do systemctl stop "$unit.service" 2>/dev/null || true; done
+  fi
+  if [[ "$ENV_CHANGED" == 1 ]]; then
+    mv -f -- "$PRIVATE_STAGE/previous" "$ENV_FILE" || {
+      echo "Restore the prior private configuration from $PRIVATE_STAGE/previous before restarting." >&2
+      return 1
+    }
   fi
   if [[ "$APP_SWAPPED" == 1 && -d "$APP_BACKUP" ]]; then
     rm -rf -- "$APP_DIR"
@@ -102,6 +112,9 @@ rollback_on_failure() {
   fi
   if [[ "$SOURCE_UPDATED" == 1 && -n "$OLD_SHA" && -n "$REPO_DIR" ]]; then
     git -c safe.directory="$REPO_DIR" -C "$REPO_DIR" reset --hard "$OLD_SHA" >/dev/null 2>&1 || true
+  fi
+  if [[ "$BRANCH_SWITCHED" == 1 ]]; then
+    git_repo -c core.hooksPath=/dev/null switch main >/dev/null 2>&1 || true
   fi
   if [[ "$APP_ROLLED_BACK" == 1 && -x "$VENV_DIR/bin/python" && -d "$APP_DIR" ]]; then
     install_app_package >/dev/null 2>&1 || true
@@ -115,6 +128,10 @@ finish_deploy() {
   local status=$?
   trap - EXIT
   rollback_on_failure "$status"
+  if [[ -n "$PRIVATE_STAGE" ]]; then
+    rm -f -- "$PRIVATE_STAGE/previous" "$PRIVATE_STAGE/next" "$PRIVATE_STAGE/configure.py"
+    rmdir -- "$PRIVATE_STAGE"
+  fi
   if [[ -n "${CHITOPROJECT_DEPLOY_SCRIPT_COPY:-}" ]]; then
     rm -f -- "$CHITOPROJECT_DEPLOY_SCRIPT_COPY"
   fi
@@ -130,7 +147,19 @@ git_repo() { git -c safe.directory="$REPO_DIR" -C "$REPO_DIR" "$@"; }
 export GIT_SSH_COMMAND="ssh -i $DEPLOY_KEY -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$KNOWN_HOSTS"
 REMOTE_URL="$(git_repo remote get-url origin 2>/dev/null)" || fail "source checkout has no readable origin remote."
 [[ "$REMOTE_URL" == "$EXPECTED_REMOTE" || "$REMOTE_URL" == "ssh://git@github.com/Alidl81/chitoproject.git" || "$REMOTE_URL" == "https://github.com/Alidl81/chitoproject.git" ]] || fail "origin is not the configured ChitoProject repository."
-[[ "$(git_repo branch --show-current)" == main ]] || fail "source checkout is not on main."
+RELEASE_BRANCH="$(git_repo branch --show-current)"
+case "$RELEASE_BRANCH" in
+  main|codex/vps-manual-payment) ;;
+  *) fail "unexpected deployment branch." ;;
+esac
+CURRENT_BRANCH="$RELEASE_BRANCH"
+if [[ "${CHITO_CONFIGURE_MANUAL:-0}" == 1 ]]; then
+  [[ $# == 1 && "$1" =~ ^[0-9a-f]{40}$ ]] || fail "manual release needs the pinned commit."
+  RELEASE_BRANCH="$MANUAL_BRANCH"
+  exec 9>/run/lock/chitoproject-manual-deploy.lock
+  flock -n 9 || fail "another manual deployment is running."
+fi
+RELEASE_REF="refs/remotes/origin/$RELEASE_BRANCH"
 REPO_STATUS="$(git_repo status --porcelain=v1 --untracked-files=all)" || fail "cannot inspect source checkout."
 [[ -z "$REPO_STATUS" ]] || \
   fail "source checkout has modified or untracked files; review and preserve them first."
@@ -193,12 +222,12 @@ for unit in "${UNITS[@]}"; do
 done
 
 OLD_SHA="$(git_repo rev-parse HEAD)"
-git_repo fetch --no-tags "$EXPECTED_REMOTE" +refs/heads/main:refs/remotes/origin/main
-NEW_SHA="$(git_repo rev-parse refs/remotes/origin/main)"
-[[ $# -le 1 ]] || fail "usage: deploy.sh [expected-main-commit]"
-[[ $# -eq 0 || "$1" == "$NEW_SHA" ]] || fail "origin/main changed after the deploy script was selected."
+git_repo fetch --no-tags "$EXPECTED_REMOTE" "refs/heads/$RELEASE_BRANCH:$RELEASE_REF"
+NEW_SHA="$(git_repo rev-parse "$RELEASE_REF")"
+[[ $# -le 1 ]] || fail "usage: deploy.sh [expected-commit]"
+[[ $# -eq 0 || "$1" == "$NEW_SHA" ]] || fail "origin/$RELEASE_BRANCH changed after the deploy script was selected."
 git_repo merge-base --is-ancestor "$OLD_SHA" "$NEW_SHA" || \
-  fail "origin/main is not a fast-forward from the local main; no code was deployed."
+  fail "origin/$RELEASE_BRANCH is not a fast-forward from the local checkout; no code was deployed."
 APP_SHA="$OLD_SHA"
 APP_HAS_GIT=0
 if [[ -d "$APP_DIR/.git" && ! -L "$APP_DIR/.git" ]]; then
@@ -206,7 +235,7 @@ if [[ -d "$APP_DIR/.git" && ! -L "$APP_DIR/.git" ]]; then
   APP_SHA="$(git -c safe.directory="$APP_DIR" -C "$APP_DIR" rev-parse --verify HEAD)" || \
     fail "cannot identify the installed Git checkout."
   git_repo merge-base --is-ancestor "$APP_SHA" "$NEW_SHA" || \
-    fail "installed Git checkout is outside the verified main history."
+    fail "installed Git checkout is outside the verified release history."
 fi
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 EXPECTED_DIR="$(mktemp -d "$INSTALL_DIR/.app-expected.XXXXXX")"
@@ -280,14 +309,31 @@ if unexpected or missing or modified:
     raise SystemExit("ChitoProject deploy stopped: application tree does not match the checked-out release (" + "; ".join(parts) + ").")
 PY
 
-git_repo -c core.hooksPath=/dev/null merge --ff-only --no-edit refs/remotes/origin/main >/dev/null
+if [[ "${CHITO_CONFIGURE_MANUAL:-0}" == 1 ]]; then
+  [[ ! -L "$ENV_FILE" && ! -L /etc/chitoproject ]] || fail "unexpected private configuration path."
+  runuser -u chitoproject -- test -x /etc/chitoproject || fail "service user cannot traverse /etc/chitoproject."
+  PRIVATE_STAGE="$(mktemp -d /etc/chitoproject/.manual.XXXXXXXX)"
+  cp -p -- "$ENV_FILE" "$PRIVATE_STAGE/previous"
+  git_repo show "$NEW_SHA:scripts/configure-manual.py" > "$PRIVATE_STAGE/configure.py"
+  python3 -I "$PRIVATE_STAGE/configure.py" "$PRIVATE_STAGE/next" </dev/tty
+  if [[ "$CURRENT_BRANCH" == main ]]; then
+    if git_repo show-ref --verify --quiet "refs/heads/$MANUAL_BRANCH"; then
+      [[ "$(git_repo rev-parse "refs/heads/$MANUAL_BRANCH")" == "$OLD_SHA" ]] || fail "existing payment branch differs from deployed code."
+      git_repo -c core.hooksPath=/dev/null switch "$MANUAL_BRANCH"
+    else
+      git_repo -c core.hooksPath=/dev/null switch --no-track -c "$MANUAL_BRANCH" "$OLD_SHA"
+    fi
+    BRANCH_SWITCHED=1
+  fi
+fi
+git_repo -c core.hooksPath=/dev/null merge --ff-only --no-edit "$RELEASE_REF" >/dev/null
 SOURCE_UPDATED=1
 
-if [[ "$APP_SHA" == "$NEW_SHA" ]]; then
+if [[ "$APP_SHA" == "$NEW_SHA" && -z "$PRIVATE_STAGE" ]]; then
   rm -rf -- "$EXPECTED_DIR"
   EXPECTED_DIR=""
   DEPLOY_SUCCESS=1
-  echo "ChitoProject is already current on main and the installed app matches $NEW_SHA"
+  echo "ChitoProject is already current on $RELEASE_BRANCH and the installed app matches $NEW_SHA"
   exit 0
 fi
 
@@ -306,6 +352,12 @@ for unit in chitoproject-bale chitoproject-telegram chitoproject-worker chitopro
   systemctl stop "$unit.service"
 done
 
+if [[ -n "$PRIVATE_STAGE" ]]; then
+  cmp -s -- "$PRIVATE_STAGE/previous" "$ENV_FILE" || fail "private configuration changed while deploying."
+  mv -f -- "$PRIVATE_STAGE/next" "$ENV_FILE"
+  ENV_CHANGED=1
+  runuser -u chitoproject -- test -r "$ENV_FILE" || fail "service cannot read private configuration."
+fi
 mv -- "$APP_DIR" "$APP_BACKUP"
 APP_SWAPPED=1
 mv -- "$STAGE_DIR" "$APP_DIR"
@@ -384,7 +436,7 @@ done
 
 DEPLOY_SUCCESS=1
 rm -rf -- "$EXPECTED_DIR" "$STAGE_DIR"
-echo "ChitoProject deployed from main: $OLD_SHA -> $NEW_SHA"
+echo "ChitoProject deployed from $RELEASE_BRANCH: $OLD_SHA -> $NEW_SHA"
 if [[ -n "$APP_BACKUP" && -d "$APP_BACKUP" ]]; then
   echo "Previous app code is preserved at $APP_BACKUP (configuration, database, and uploads remain outside the app tree)."
 fi
