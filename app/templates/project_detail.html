@@ -72,12 +72,15 @@
         {% elif not stage.website_checkout %}<p>کارت‌به‌کارت{% if stage.bank_reference %} · شناسهٔ بانکی <bdi>{{ stage.bank_reference }}</bdi>{% endif %}</p>{% endif %}
         {% if stage.status == 'receipt_pending' %}
           <a class="button secondary" href="/admin/payment-stages/{{ stage.id }}/receipt?v={{ receipt_tokens[stage.id] }}">دریافت رسید</a>
-          <form method="post" action="/admin/payment-stages/{{ stage.id }}/receipt" class="form-stack" data-confirm="مبلغ و شناسه را با گردش واقعی حساب مقصد تطبیق داده‌اید؟">
+          <form method="post" action="/admin/payment-stages/{{ stage.id }}/receipt" class="form-stack">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
             <input type="hidden" name="receipt_token" value="{{ receipt_tokens[stage.id] }}">
-            <label>مبلغ وصول‌شده (تومان)<input name="amount_toman" type="number" min="1" required></label>
-            <label>شناسهٔ بانکی<input name="reference" maxlength="80" required></label>
-            <button name="decision" value="confirm" class="button primary">تأیید وصول و ارسال فایل</button>
+            <label>مبلغ وصول‌شده (تومان)<input name="amount_toman" type="text" inputmode="numeric" dir="ltr" maxlength="20" required></label>
+            <small class="muted">مبلغ مرحلهٔ {{ stage.number }} برابر {{ '{:,}'.format(stage.amount_toman) }} تومان است. مبلغ واریز را از گردش حساب وارد کنید.</small>
+            <label>شناسهٔ پیگیری بانکی<input name="reference" dir="ltr" minlength="4" maxlength="80" autocomplete="off" required></label>
+            <small class="muted">۴ تا ۸۰ نویسه شامل رقم، حرف انگلیسی یا خط تیره. ارقام فارسی هم پذیرفته می‌شوند.</small>
+            <button type="submit" name="decision" value="check" class="button secondary">بررسی بدون ثبت و ارسال فایل</button>
+            <button type="submit" name="decision" value="confirm" class="button primary" data-action-confirm="مبلغ و شناسه را با گردش واقعی حساب مقصد تطبیق داده‌اید؟ با تأیید، دانلود باز می‌شود و فایل و رمز برای مشتری ارسال می‌شوند.">تأیید وصول و ارسال فایل</button>
           </form>
           <form method="post" action="/admin/payment-stages/{{ stage.id }}/receipt" class="form-stack">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">

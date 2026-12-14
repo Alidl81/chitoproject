@@ -522,9 +522,19 @@ async def publish_payment_stage(project_id: str, request: Request, db: AsyncSess
     return redirect(target, "stage-preview-queued")
 
 
+_BANK_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+
+
+def _receipt_amount(raw: str) -> int | None:
+    value = raw.strip().translate(_BANK_DIGITS)
+    if not re.fullmatch(r"[0-9]{1,13}|[0-9]{1,3}(?:[,٬، ][0-9]{3}){1,4}", value):
+        return None
+    return int(re.sub(r"[,٬، ]", "", value))
+
+
 @router.post("/payment-stages/{stage_id}/receipt")
 async def review_stage_receipt(stage_id: str, request: Request, db: AsyncSession = Depends(get_session),
-                               decision: str = Form(""), amount_toman: int = Form(0),
+                               decision: str = Form(""), amount_toman: str = Form(""),
                                reference: str = Form(""), reason: str = Form(""), receipt_token: str = Form("")):
     guard = await _guard(request, db, "payments.review", post=True)
     if not isinstance(guard, tuple):
@@ -534,13 +544,19 @@ async def review_stage_receipt(stage_id: str, request: Request, db: AsyncSession
     project = await db.get(Project, stage.project_id, with_for_update=True) if stage else None
     chat = await db.get(Conversation, project.conversation_id) if project else None
     target = f"/admin/projects/{project.id}" if project else "/admin/projects"
-    if (not project or project.archived_at or project.status != "in_progress" or not project.staged_payment
-            or not chat or chat.customer_id != project.customer_id or chat.admin_id is not None):
-        return redirect(target, "stage-invalid")
-    if decision in {"confirm", "reject"} and (
-        not stage.receipt_key or receipt_token != digest_token(stage.receipt_key)
-    ):
-        return redirect(target, "receipt-changed")
+    if not stage or not project or project.archived_at:
+        return redirect(target, "receipt-project-missing")
+    if decision in {"check", "confirm", "reject"}:
+        if stage.status == "paid":
+            return redirect(target, "receipt-already-paid")
+        if stage.website_checkout or stage.status != "receipt_pending":
+            return redirect(target, "receipt-not-pending")
+        if not stage.receipt_key or receipt_token != digest_token(stage.receipt_key):
+            return redirect(target, "receipt-changed")
+    if project.status != "in_progress" or not project.staged_payment:
+        return redirect(target, "receipt-project-state")
+    if not chat or chat.customer_id != project.customer_id or chat.admin_id is not None:
+        return redirect(target, "receipt-chat")
     callback = f"{stage.id}:{stage.version}"
     if (decision == "manual" and stage.website_checkout and not stage.gateway_authority
             and not stage.gateway_reference and not stage.verified_at and stage.status in {"preview_pending", "awaiting_payment"}
@@ -557,7 +573,9 @@ async def review_stage_receipt(stage_id: str, request: Request, db: AsyncSession
             stage.deadline = None
             await stage_job(db, chat, stage, "stage_card")
         _audit(db, admin, "stage.payment_reopened", "project", project.id, {"number": stage.number})
-    elif decision == "reject" and not stage.website_checkout and stage.status == "receipt_pending" and 5 <= len(reason.strip()) <= 500:
+    elif decision == "reject":
+        if not 5 <= len(reason.strip()) <= 500:
+            return redirect(target, "receipt-reason")
         stage.status = "awaiting_payment"
         await enqueue_text(
             db, chat, f"رسید مرحلهٔ {stage.number} تأیید نشد.\nدلیل: {reason.strip()}",
@@ -567,19 +585,32 @@ async def review_stage_receipt(stage_id: str, request: Request, db: AsyncSession
         db.add(ProjectEvent(project_id=project.id, actor_type="admin", actor_id=str(admin.id),
                             event_type="receipt_rejected", note=f"مرحلهٔ {stage.number} · {reason.strip()}", private=False))
         _audit(db, admin, "stage.receipt_rejected", "project", project.id, {"number": stage.number, "reason": reason.strip()})
-    elif decision == "confirm" and not stage.website_checkout and stage.status == "receipt_pending" and stage.receipt_key and stage_configured(chat.platform, stage):
-        reference = reference.strip().upper().translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789"))
+    elif decision in {"check", "confirm"}:
         if await cancel_pending(db, project.id):
             return redirect(target, "resolve-cancel-first")
-        if amount_toman != stage.amount_toman or not re.fullmatch(r"[0-9A-Z][0-9A-Z-]{3,79}", reference):
-            return redirect(target, "stage-invalid")
+        amount = _receipt_amount(amount_toman)
+        if not amount:
+            return redirect(target, "receipt-amount-format")
+        if amount != stage.amount_toman:
+            return redirect(target, "receipt-amount-mismatch")
+        reference = "".join(reference.translate(_BANK_DIGITS).split())
+        if not re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z-]{3,79}", reference):
+            return redirect(target, "receipt-reference-format")
+        reference = reference.upper()
         if await db.scalar(select(PaymentStage.id).where(func.upper(PaymentStage.bank_reference) == reference)):
             return redirect(target, "stage-reference-used")
+        if not stage_configured(chat.platform, stage):
+            return redirect(target, "receipt-config")
         try:
             asset_path(stage.receipt_key)
+        except (ValueError, OSError):
+            return redirect(target, "receipt-file-missing")
+        try:
             asset_path(stage.archive_key)
-        except ValueError:
-            return redirect(target, "stage-invalid")
+        except (ValueError, OSError):
+            return redirect(target, "receipt-archive-missing")
+        if decision == "check":
+            return redirect(target, "receipt-checked")
         stage.bank_reference, stage.verified_at, stage.status = reference, now_utc(), "paid"
         project.updated_at = now_utc()
         await stage_job(db, chat, stage, "stage_zip")
@@ -588,9 +619,9 @@ async def review_stage_receipt(stage_id: str, request: Request, db: AsyncSession
             await cancel_reminders(db, project.id)
         db.add(ProjectEvent(project_id=project.id, actor_type="admin", actor_id=str(admin.id),
                             event_type="stage_paid", note=f"واریز مرحلهٔ {stage.number} تأیید شد.", private=False))
-        _audit(db, admin, "stage.receipt_verified", "project", project.id, {"number": stage.number, "amount_toman": amount_toman})
+        _audit(db, admin, "stage.receipt_verified", "project", project.id, {"number": stage.number, "amount_toman": amount})
     else:
-        return redirect(target, "stage-invalid")
+        return redirect(target, "receipt-action")
     try:
         await db.commit()
     except IntegrityError:
