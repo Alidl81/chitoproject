@@ -196,6 +196,23 @@ async def dismiss_stage_message(db: AsyncSession, chat: Conversation, stage: Pay
     row = await _stage_message(db, chat, stage, operation)
     if not row:
         return
+    await _dismiss_stage_row(db, chat, row)
+
+
+async def dismiss_visible_stages(db: AsyncSession, chat: Conversation) -> None:
+    """Close already displayed prompts on /start. Keep new notifications and deliveries queued."""
+    rows = await db.scalars(select(OutboxMessage).where(
+        OutboxMessage.conversation_id == chat.id, OutboxMessage.platform == chat.platform,
+        OutboxMessage.chat_id == chat.chat_id, OutboxMessage.status == "sent",
+        OutboxMessage.operation.in_(("stage_video", "stage_card", "stage_note")),
+        OutboxMessage.provider_message_id.is_not(None),
+    ).with_for_update(skip_locked=True))
+    for row in rows:
+        await _dismiss_stage_row(db, chat, row)
+
+
+async def _dismiss_stage_row(db: AsyncSession, chat: Conversation, row: OutboxMessage) -> None:
+    operation = "stage_video" if row.operation == "stage_video" else "stage_card"
     await _cancel_unsent_note(db, row)
     row.status, row.lease_until = "canceled", None
     message_id = row.provider_message_id
@@ -205,6 +222,21 @@ async def dismiss_stage_message(db: AsyncSession, chat: Conversation, stage: Pay
             dedupe_key=f"clear:{row.id}:{message_id}", platform=chat.platform, chat_id=chat.chat_id,
             conversation_id=chat.id, operation="stage_clear", provider_message_id=message_id, body=operation,
         ))
+
+
+async def restore_receipt_notice(db: AsyncSession, chat: Conversation, stage: PaymentStage) -> bool:
+    """Reopen the retry notice after /start without prompting a second payment."""
+    row = await _stage_message(db, chat, stage, "stage_card")
+    if not row or row.operation != "stage_note" or not row.transcript_message_id:
+        return False
+    retry = f"c:pe:{stage_payload(stage)}"
+    if not any(button.get("callback_data") == retry for line in row.keyboard or [] for button in line):
+        return False
+    entry = await db.get(ConversationMessage, row.transcript_message_id)
+    if not entry or entry.conversation_id != chat.id or entry.direction != "outbound":
+        return False
+    await stage_screen(db, chat, stage, entry.content, row.keyboard)
+    return True
 
 
 async def stage_screen(db: AsyncSession, chat: Conversation, stage: PaymentStage,

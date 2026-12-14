@@ -19,7 +19,7 @@ from app.bot.flow import (
     _stored_bytes_for_conversation,
     handle_update,
 )
-from app.bot.transport import BotAdapter
+from app.bot.transport import BotAdapter, ProviderError
 from app.config import settings
 from app.models import (
     AdminSession,
@@ -231,6 +231,97 @@ async def test_start_menu_and_registration_use_compact_inline_edit_flow(db_conte
     assert selection.operation == "edit"
     assert selection.body == "پروژه‌ات نرم‌افزاریه یا سخت‌افزاری؟"
     assert [row[0]["callback_data"] for row in selection.keyboard] == ["c:track:computer", "c:track:hardware"]
+
+
+@pytest.mark.parametrize("platform", ["telegram", "bale"])
+@pytest.mark.parametrize("staff", [False, True])
+async def test_start_replaces_deleted_menu_and_ignores_late_taps(db_context, monkeypatch, platform, staff):
+    session, maker = db_context
+    monkeypatch.setattr(bot_worker, "SessionLocal", maker)
+    if staff:
+        admin = AdminUser(username="operator", password_hash="unused", role=Role.OWNER.value)
+        session.add(admin)
+        await session.flush()
+        session.add(PlatformIdentity(platform=platform, provider_user_id="78", chat_id="78", admin_id=admin.id))
+
+    events = []
+
+    class Adapter(FakeAdapter):
+        async def send_message(self, chat_id, text, keyboard=None):
+            events.append("send")
+            return await super().send_message(chat_id, text, keyboard)
+
+        async def delete_message(self, chat_id, message_id):
+            events.append(("delete", message_id))
+            if message_id == "501":
+                raise ProviderError("already deleted", permanent=True)
+            return True
+
+        async def clear_keyboard(self, chat_id, message_id):
+            raise ProviderError("missing", permanent=True)
+
+    adapter = Adapter()
+
+    async def dispatch(update):
+        await handle_update(session, platform, update, adapter)
+        await session.commit()
+        await bot_worker.process_outbox_batch({platform: adapter})
+        session.expire_all()
+        return await session.scalar(select(Conversation))
+
+    chat = await dispatch(_message_update(1, 78, "/start"))
+    assert chat.ui_message_id == "501"
+    events.clear()
+    chat = await dispatch(_message_update(2, 78, "/start@ExampleBot"))
+    assert chat.ui_message_id == "502" and chat.state == "home"
+    assert len(adapter.sent) == 2 and not adapter.edited
+    assert events[0] == "send" and events.count(("delete", "501")) == 1
+    assert ("delete", "502") not in events
+    assert adapter.sent_keyboards[-1][0][0]["callback_data"].startswith("a:" if staff else "c:")
+
+    action = "a:home" if staff else "c:new"
+    tap = _callback_update(3, 78, action)
+    tap["callback_query"]["message"]["message_id"] = 501
+    chat = await dispatch(tap)
+    assert not adapter.edited and chat.state == "home"
+    tap = _callback_update(4, 78, action)
+    tap["callback_query"]["message"]["message_id"] = 502
+    await dispatch(tap)
+    assert adapter.edited[-1][1] == "502"
+
+
+async def test_start_supersedes_claimed_ui_and_only_clears_transient_messages(db_context, monkeypatch):
+    session, maker = db_context
+    monkeypatch.setattr(bot_worker, "SessionLocal", maker)
+    deleted = []
+
+    class Adapter(FakeAdapter):
+        async def delete_message(self, chat_id, message_id):
+            deleted.append(message_id)
+            return True
+
+    adapter = Adapter()
+    await handle_update(session, "telegram", _message_update(1, 78, "/start"), adapter)
+    await session.commit()
+    await bot_worker.process_outbox_batch({"telegram": adapter})
+    chat = await session.scalar(select(Conversation))
+    for kind in ("stage_card", "stage_video", "stage_note", "stage_zip", "stage_secret", "document"):
+        session.add(OutboxMessage(
+            conversation_id=chat.id, chat_id="78", platform="telegram", operation=kind,
+            provider_message_id=kind, dedupe_key=f"test:{kind}", body="stage:1", status="sent",
+        ))
+    await handle_update(session, "telegram", _callback_update(2, 78, "c:new"), adapter)
+    await session.commit()
+    [claimed] = await bot_worker._claim_outbox()
+    await handle_update(session, "telegram", _message_update(3, 78, "/start"), adapter)
+    await handle_update(session, "telegram", _message_update(4, 78, "/start"), adapter)
+    await session.commit()
+    assert not await bot_worker._dispatch_outbox(claimed, {"telegram": adapter})
+    await bot_worker.process_outbox_batch({"telegram": adapter})
+    await session.refresh(chat)
+    assert chat.state == "home" and chat.ui_message_id == "502"
+    assert not adapter.edited and len(adapter.sent) == 2
+    assert sorted(deleted) == ["1", "3", "4", "501", "stage_card", "stage_note", "stage_video"]
 
 
 @pytest.mark.asyncio

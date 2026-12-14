@@ -213,7 +213,7 @@ async def _claim_outbox(limit: int = 100) -> list[int]:
                 (OutboxMessage.status == "pending") & (OutboxMessage.next_attempt_at <= now),
                 (OutboxMessage.status == "processing") & (OutboxMessage.lease_until.is_not(None)) & (OutboxMessage.lease_until <= now),
             )
-        ).order_by(OutboxMessage.id).with_for_update(skip_locked=True).limit(limit)
+        ).order_by(OutboxMessage.force_send.desc(), OutboxMessage.id).with_for_update(skip_locked=True).limit(limit)
         rows = list((await session.scalars(query)).all())
         ids = []
         for row in rows:
@@ -345,6 +345,11 @@ async def _dispatch_outbox(row_id: int, adapters: dict[str, BotAdapter]) -> bool
         row = await session.get(OutboxMessage, row_id)
         if not row or row.status != "processing":
             return False
+        conversation = await session.get(Conversation, row.conversation_id, with_for_update=row.use_as_ui)
+        if row.use_as_ui:
+            await session.refresh(row)
+            if row.status != "processing":
+                return False
         adapter = adapters.get(row.platform)
         if adapter is None:
             _defer_outbox(session, row, "connector_unavailable", 300, permanent=False)
@@ -359,7 +364,6 @@ async def _dispatch_outbox(row_id: int, adapters: dict[str, BotAdapter]) -> bool
             await session.refresh(row)
             if row.status != "processing":
                 return False
-        conversation = await session.get(Conversation, row.conversation_id)
         transcript = await session.get(ConversationMessage, row.transcript_message_id) if row.transcript_message_id else None
         try:
             message_id = row.provider_message_id
@@ -393,6 +397,17 @@ async def _dispatch_outbox(row_id: int, adapters: dict[str, BotAdapter]) -> bool
                 row.provider_message_id = message_id
             elif operation == "stage_clear":
                 deleted = await _clear_stage_message(adapter, row, conversation)
+            elif operation == "ui_clear":
+                if (not conversation or conversation.chat_id != row.chat_id or conversation.platform != row.platform
+                        or not message_id or message_id == conversation.ui_message_id or row.body not in {"menu", "command"}):
+                    raise ProviderError("invalid_cleanup_target", permanent=True)
+                try:
+                    deleted = await adapter.delete_message(row.chat_id, message_id)
+                except ProviderError as exc:
+                    if not exc.permanent or exc.retry_after:
+                        raise
+                if not deleted and row.body == "menu":
+                    await adapter.clear_keyboard(row.chat_id, message_id)
             elif operation in {"stage_zip", "stage_secret"}:
                 await _send_stage_job(session, adapter, row, conversation)
             elif operation == "send":
@@ -477,6 +492,7 @@ async def _dispatch_outbox(row_id: int, adapters: dict[str, BotAdapter]) -> bool
             row.last_error = None
             if row.use_as_ui and conversation and operation in {"send", "edit"}:
                 conversation.ui_message_id = message_id
+                row.provider_message_id = message_id
             if transcript and operation == "review_del" and message_id:
                 transcript.deleted_from_chat = True
             if transcript and row.operation != "review_del":
@@ -533,7 +549,10 @@ async def process_outbox_batch(adapters: dict[str, BotAdapter]) -> int:
     if not ids:
         return 0
     async with SessionLocal() as session:
-        rows = list((await session.scalars(select(OutboxMessage).where(OutboxMessage.id.in_(ids)).order_by(OutboxMessage.id))).all())
+        # Send /start first, even if expired menus or missing messages need cleanup.
+        rows = list(await session.scalars(select(OutboxMessage).where(OutboxMessage.id.in_(ids)).order_by(
+            OutboxMessage.force_send.desc(), OutboxMessage.id,
+        )))
         groups: dict[tuple[str, str], list[int]] = defaultdict(list)
         for row in rows:
             groups[(row.platform, row.chat_id)].append(row.id)
@@ -548,7 +567,7 @@ async def process_outbox_batch(adapters: dict[str, BotAdapter]) -> int:
                 else:
                     async with SessionLocal() as session:
                         current = await session.get(OutboxMessage, row_id)
-                        should_pause = bool(current and current.operation != "stage_clear"
+                        should_pause = bool(current and current.operation not in {"stage_clear", "ui_clear"}
                                             and current.status in {"pending", "processing"})
                         if should_pause:
                             await session.execute(
@@ -562,7 +581,8 @@ async def process_outbox_batch(adapters: dict[str, BotAdapter]) -> int:
                             break
                 if index < len(group_ids) - 1:
                     row = next((item for item in rows if item.id == row_id), None)
-                    await asyncio.sleep(1.05 if row and row.operation != "delete" else 0.2)
+                    cleanup = row and row.operation in {"delete", "ui_clear", "stage_clear"}
+                    await asyncio.sleep(0.2 if cleanup else 1.05)
             return sent
 
     results = await asyncio.gather(*(dispatch_group(group) for group in groups.values()), return_exceptions=True)

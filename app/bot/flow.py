@@ -34,8 +34,10 @@ from app.bot.payment import (
     REVISIONS_PER_STAGE,
     cancel_pending,
     dismiss_stage_message,
+    dismiss_visible_stages,
     is_expired,
     owned_stage,
+    restore_receipt_notice,
     stage_configured,
     stage_job,
     stage_payload,
@@ -277,9 +279,60 @@ async def _archive_event(db: AsyncSession, conversation: Conversation, user_labe
     conversation.updated_at = now_utc()
 
 
+async def _reset_start_messages(db: AsyncSession, chat: Conversation, update: dict[str, Any]) -> None:
+    # The conversation is locked by _conversation. The worker takes the same lock
+    # before dispatch so a claimed edit cannot overwrite the next menu.
+    scope = (OutboxMessage.conversation_id == chat.id, OutboxMessage.platform == chat.platform,
+             OutboxMessage.chat_id == chat.chat_id)
+    obsolete = await db.scalars(select(OutboxMessage).where(
+        *scope, OutboxMessage.use_as_ui.is_(True), OutboxMessage.status.in_(("pending", "processing")),
+    ).with_for_update())
+    for row in obsolete:
+        row.status, row.lease_until = "canceled", None
+        if row.transcript_message_id:
+            entry = await db.get(ConversationMessage, row.transcript_message_id)
+            if entry:
+                entry.metadata_json = {**(entry.metadata_json or {}), "delivery_status": "canceled"}
+
+    # Older sends kept their actual provider ID only on the transcript. A menu
+    # can have many revisions, all referring to the same message in this chat.
+    menus = set(await db.scalars(select(ConversationMessage.provider_message_id).join(
+        OutboxMessage, OutboxMessage.transcript_message_id == ConversationMessage.id,
+    ).where(
+        *scope, OutboxMessage.use_as_ui.is_(True), OutboxMessage.status == "sent",
+        ConversationMessage.conversation_id == chat.id, ConversationMessage.direction == "outbound",
+        ConversationMessage.deleted_from_chat.is_(False), ConversationMessage.provider_message_id.is_not(None),
+    ).distinct()))
+    if chat.ui_message_id:
+        menus.add(chat.ui_message_id)
+    await dismiss_visible_stages(db, chat)
+    chat.ui_message_id = None
+
+    commands = set(await db.scalars(select(ConversationMessage.provider_message_id).where(
+        ConversationMessage.conversation_id == chat.id, ConversationMessage.direction == "inbound",
+        ConversationMessage.content == "/start", ConversationMessage.message_kind == "text",
+        ConversationMessage.deleted_from_chat.is_(False), ConversationMessage.provider_message_id.is_not(None),
+    )))
+    message = update.get("message") or update.get("edited_message") or {}
+    if message.get("message_id"):
+        commands.add(str(message["message_id"]))
+    targets = menus | commands
+    scheduled = select(OutboxMessage.provider_message_id).where(
+        *scope, OutboxMessage.operation.in_(("ui_clear", "delete")), OutboxMessage.provider_message_id.in_(targets),
+    )
+    for target in targets - set(await db.scalars(scheduled)):
+        db.add(OutboxMessage(
+            dedupe_key=f"ui-clear:{digest_token(f'{chat.id}:{target}')}", platform=chat.platform,
+            chat_id=chat.chat_id, conversation_id=chat.id, operation="ui_clear", provider_message_id=target,
+            body="menu" if target in menus else "command",
+        ))
+
+
 async def _queue_ui(db: AsyncSession, conversation: Conversation, text: str,
                     keyboard: list[list[dict[str, str]]] | None, update: dict[str, Any],
                     *, force_send: bool = False) -> None:
+    if force_send:
+        await _reset_start_messages(db, conversation, update)
     body = text[:3900]
     operation = "send" if force_send or not conversation.ui_message_id else "edit"
     provider_message_id = None if operation == "send" else conversation.ui_message_id
@@ -1132,6 +1185,8 @@ async def _stage_action(db: AsyncSession, chat: Conversation, action: str, stage
         await _queue_ui(db, chat, text, [*keyboard, back], update)
         return
     if show_card:
+        if action == "ps" and stage.receipt_key and await restore_receipt_notice(db, chat, stage):
+            return
         if stage.deadline and is_expired(stage):
             await stage_screen(db, chat, stage,
                                f"مهلت مرحلهٔ {stage.number} گذشته. اگه قبلاً واریز کردی، رسید رو بفرست. در غیر این صورت با پشتیبانی هماهنگ کن.",
@@ -1251,6 +1306,18 @@ async def handle_update(db: AsyncSession, platform: str, update: dict[str, Any],
         # Preserve the linked identity so the owner can restore bot access.
         return
     conversation = await _conversation(db, identity, platform, chat_id)
+
+    # A tap on an old keyboard can arrive after /start, even when deletion succeeded.
+    source_id = str(message.get("message_id", ""))
+    if callback and source_id and source_id != conversation.ui_message_id and await db.scalar(
+        select(OutboxMessage.id).where(
+            OutboxMessage.conversation_id == conversation.id,
+            OutboxMessage.provider_message_id == source_id,
+            (OutboxMessage.operation == "stage_clear") |
+            ((OutboxMessage.operation == "ui_clear") & (OutboxMessage.body == "menu")),
+        ).limit(1)
+    ):
+        return
 
     if is_start and start_arg.startswith("link_"):
         linked = await _finish_admin_link(db, identity, platform, start_arg.removeprefix("link_"), conversation, update, user)
@@ -1570,12 +1637,12 @@ async def handle_update(db: AsyncSession, platform: str, update: dict[str, Any],
         if message_text.strip().casefold() in {"/menu", "/help"} and inbound:
             await _queue_delete(db, conversation, inbound, update)
         if staff:
-            await _staff_menu(db, conversation, update, staff)
+            await _staff_menu(db, conversation, update, staff, force_send=is_start)
         else:
             if conversation.state in {"support", "clear_confirm"}:
                 await _clear_support_messages(db, conversation, update)
             first_name = str(user.get("first_name", "")).strip()[:60]
-            await _show_home(db, conversation, update, greeting=first_name)
+            await _show_home(db, conversation, update, greeting=first_name, force_send=is_start)
         return
     if message_text.strip().casefold() == "/cancel":
         if not staff and conversation.state in {"support", "clear_confirm"}:

@@ -33,7 +33,7 @@ async def test_one_payment_message_through_review(db_context, monkeypatch, platf
     monkeypatch.setattr(settings, "payment_archive_key", SecretStr("x" * 40))
     adapter = AsyncMock()
     adapter.send_preview_video.return_value = "video"
-    adapter.send_message.side_effect = ["menu", "card", "retry", "password"]
+    adapter.send_message.side_effect = ["menu", "card", "retry", "new-menu", "restored", "password"]
     adapter.delete_message.return_value = True
     updates = count(100)
 
@@ -54,6 +54,8 @@ async def test_one_payment_message_through_review(db_context, monkeypatch, platf
         await dispatch()
 
     await interact("/start")
+    adapter.delete_message.assert_awaited_once_with("42", "100")
+    adapter.delete_message.reset_mock()
     chat = await db.scalar(select(Conversation))
     project = Project(public_id="CP-TEST", title="تست", description="شرح", status="in_progress",
                       customer_id=chat.customer_id, conversation_id=chat.id, staged_payment=True)
@@ -103,14 +105,21 @@ async def test_one_payment_message_through_review(db_context, monkeypatch, platf
     assert adapter.send_message.await_count == 2
     await receipt("c" * 32, "card", "reject")
     assert "ناخوانا" in adapter.send_message.await_args.args[1]
-    await interact(target="retry", action="pe")
-    await receipt("d" * 32, "retry", "confirm")
+    assert adapter.send_message.await_count == 3
+    await interact("/start")
+    adapter.delete_message.assert_any_await("42", "menu")
+    adapter.delete_message.assert_any_await("42", "retry")
+    await interact(target="new-menu", action="ps")
+    assert "ناخوانا" in adapter.send_message.await_args.args[1]
+    assert "شماره کارت" not in adapter.send_message.await_args.args[1]
+    await interact(target="restored", action="pe")
+    await receipt("d" * 32, "restored", "confirm")
     await dispatch()
     adapter.send_document.assert_awaited_once()
     assert "رمز فایل" in adapter.send_message.await_args.args[1]
-    assert adapter.send_message.await_count == 4
-    assert adapter.delete_message.await_count == 3
-    assert (await db.scalar(select(Conversation))).ui_message_id == "menu"
+    assert adapter.send_message.await_count == 6
+    assert adapter.delete_message.await_count == 6
+    assert (await db.scalar(select(Conversation))).ui_message_id == "new-menu"
 
 
 async def test_unchanged_edit_does_not_send_a_duplicate():
